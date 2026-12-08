@@ -1,0 +1,6 @@
+{
+  "name": "Project Titan",
+  "description": "Realistic futuristic tactical first-person shooter with PBR rendering, modular military arena, and scalable performance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
