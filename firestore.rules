@@ -1,0 +1,186 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'callsign',
+          'xp',
+          'level',
+          'credits',
+          'matchesPlayed',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'unlockedSkins',
+          'loadout',
+          'recentMatches',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'callsign',
+          'email',
+          'photoURL',
+          'xp',
+          'level',
+          'credits',
+          'matchesPlayed',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'unlockedSkins',
+          'loadout',
+          'recentMatches',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 16
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.xp is int && data.xp >= 0 && data.xp <= 1000000
+        && data.level is int && data.level >= 1 && data.level <= 500
+        && data.credits is int && data.credits >= 0 && data.credits <= 10000000
+        && data.matchesPlayed is int && data.matchesPlayed >= 0 && data.matchesPlayed <= 1000000
+        && data.wins is int && data.wins >= 0 && data.wins <= 1000000
+        && data.totalKills is int && data.totalKills >= 0 && data.totalKills <= 5000000
+        && data.totalDeaths is int && data.totalDeaths >= 0 && data.totalDeaths <= 5000000
+        && data.totalHeadshots is int && data.totalHeadshots >= 0 && data.totalHeadshots <= 5000000
+        && data.bestKillStreak is int && data.bestKillStreak >= 0 && data.bestKillStreak <= 1000
+        && data.unlockedSkins is list && data.unlockedSkins.size() <= 32
+        && (data.unlockedSkins.size() == 0 || data.unlockedSkins[0] is string)
+        && data.loadout is map && data.loadout.keys().size() <= 16
+        && data.recentMatches is list && data.recentMatches.size() <= 8
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll([
+          'uid',
+          'callsign',
+          'level',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'callsign',
+          'level',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 16
+        && data.level is int && data.level >= 1 && data.level <= 500
+        && data.wins is int && data.wins >= 0 && data.wins <= 1000000
+        && data.totalKills is int && data.totalKills >= 0 && data.totalKills <= 5000000
+        && data.totalDeaths is int && data.totalDeaths >= 0 && data.totalDeaths <= 5000000
+        && data.totalHeadshots is int && data.totalHeadshots >= 0 && data.totalHeadshots <= 5000000
+        && data.bestKillStreak is int && data.bestKillStreak >= 0 && data.bestKillStreak <= 1000
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'callsign',
+          'email',
+          'photoURL',
+          'xp',
+          'level',
+          'credits',
+          'matchesPlayed',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'unlockedSkins',
+          'loadout',
+          'recentMatches',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /leaderboard/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if request.query.limit != null && request.query.limit <= 20;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isVerifiedUser()
+        && isValidLeaderboardEntry(incoming())
+        && incoming().uid == userId;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isVerifiedUser()
+        && isValidLeaderboardEntry(incoming())
+        && incoming().uid == existing().uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'callsign',
+          'level',
+          'wins',
+          'totalKills',
+          'totalDeaths',
+          'totalHeadshots',
+          'bestKillStreak',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

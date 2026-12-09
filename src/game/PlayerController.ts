@@ -1,8 +1,19 @@
 import * as THREE from 'three';
 import type { AudioSynth } from '../engine/AudioSynth';
-import type { HudSnapshot, SpawnPoint, WeaponId } from '../types/game';
-import type { ArenaInstance, ExplosiveBarrel } from './ArenaBuilder';
+import type {
+  DamagePopupEvent,
+  HudSnapshot,
+  PlayerLoadout,
+  SpawnPoint,
+  WeaponAttachmentLoadout,
+  WeaponId,
+  WeaponSpec,
+} from '../types/game';
+import type { ArenaInstance, ExplosiveBarrel, WeaponPickup } from './ArenaBuilder';
 import type { BotManager } from './BotController';
+import {
+  DEFAULT_ATTACHMENTS,
+} from './CharacterDefinitions';
 import {
   applyArmorDamage,
   MAX_ARMOR,
@@ -11,14 +22,22 @@ import {
   RESPAWN_DELAY_SEC,
   SPAWN_PROTECTION_SEC,
 } from './CombatRules';
-import { WEAPON_ORDER, WEAPON_SPECS } from './WeaponDefinitions';
+import { DEFAULT_LOADOUT } from './LoadoutStore';
+import {
+  resolveEffectiveWeaponSpec,
+  WEAPON_ORDER,
+  WEAPON_SPECS,
+} from './WeaponDefinitions';
 import type { WeaponViewmodel } from './WeaponViewmodel';
 
 const PLAYER_RADIUS = 0.42;
-const PLAYER_HEIGHT = 1.78;
-const EYE_HEIGHT = 1.6;
+const STAND_HEIGHT = 1.78;
+const CROUCH_HEIGHT = 1.18;
+const STAND_EYE_HEIGHT = 1.6;
+const CROUCH_EYE_HEIGHT = 1.02;
 const WALK_SPEED = 7.2;
 const SPRINT_SPEED = 10.8;
+const CROUCH_SPEED = 4.35;
 const JUMP_VELOCITY = 8.6;
 const GRAVITY = 22.0;
 const COYOTE_TIME = 0.12;
@@ -47,6 +66,13 @@ interface ImpactFlare {
 
 interface TracerStreak {
   line: THREE.Line;
+  mat: THREE.LineBasicMaterial;
+  positions: Float32Array;
+  life: number;
+}
+
+interface LightningArc {
+  line: THREE.Line;
   positions: Float32Array;
   life: number;
 }
@@ -56,6 +82,13 @@ interface FlyingRocket {
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   life: number;
+}
+
+interface FlyingGrenade {
+  mesh: THREE.Group;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  fuse: number;
 }
 
 interface ExplosionRing {
@@ -81,21 +114,66 @@ export class PlayerController {
   private readonly disposables: { dispose: () => void }[] = [];
   private botManager: BotManager | null = null;
   private onPlayerDeath?: (killerName: string, weaponShort: string) => void;
+  private onRemotePlayerHit?: (
+    targetId: string,
+    hitZone: 'head' | 'body',
+    weaponId: WeaponId,
+    hitPoint: THREE.Vector3
+  ) => void;
+  private onLocalWeaponFire?: (
+    weaponId: WeaponId,
+    start: THREE.Vector3,
+    end: THREE.Vector3
+  ) => void;
+  private onRemoteSplash?: (
+    center: THREE.Vector3,
+    radius: number,
+    damage: number,
+    weaponId: WeaponId
+  ) => void;
+
+  private loadout: PlayerLoadout = {
+    ...DEFAULT_LOADOUT,
+    outfit: { ...DEFAULT_LOADOUT.outfit },
+    weaponSkins: { ...DEFAULT_LOADOUT.weaponSkins },
+    weaponAttachments: {},
+  };
+  private fieldUpgrades: Partial<Record<WeaponId, WeaponAttachmentLoadout>> = {};
 
   // Combat vitals & match stats
   private health = MAX_HEALTH;
   private armor = MAX_ARMOR;
+  private currentMaxArmor = MAX_ARMOR;
   private isDead = false;
+  private isEliminated = false;
+  private allowRespawn = true;
   private respawnTimer = 0;
   private spawnProtection = SPAWN_PROTECTION_SEC;
   private damageFlash = 0;
   private damageDirDeg = 0;
   private hitMarker: 'none' | 'body' | 'head' | 'kill' = 'none';
   private hitMarkerTimer = 0;
+  private killStreak = 0;
+  private bestKillStreak = 0;
+  private killStreakTimer = 0;
+  private killStreakLabel: string | null = null;
+  private readonly damagePopups: DamagePopupEvent[] = [];
+  private nextDamagePopupId = 1;
+  private zoneDamageCarry = 0;
   public shotsFired = 0;
   public shotsHit = 0;
   public headshots = 0;
   public deaths = 0;
+  public damageDealt = 0;
+
+  // Backpack & Tactical Utility Belt (Free Fire-inspired scavenging depth)
+  private backpackLevel: 1 | 2 | 3 = 1;
+  private medkits = 1;
+  private grenades = 1;
+  private grenadeThrowCooldown = 0;
+  private meleeCooldown = 0;
+  private lootPrompt: string | null = null;
+  private nearbyLoot: WeaponPickup | null = null;
 
   // Pooled combat VFX
   private readonly sparks: ImpactSpark[] = [];
@@ -103,10 +181,16 @@ export class PlayerController {
   private readonly impactMarks: THREE.Mesh[] = [];
   private nextImpactMarkIdx = 0;
   private readonly tracers: TracerStreak[] = [];
+  private readonly lightningArcs: LightningArc[] = [];
   private readonly rockets: FlyingRocket[] = [];
+  private readonly activeGrenades: FlyingGrenade[] = [];
   private readonly explosions: ExplosionRing[] = [];
   private readonly rocketGeo: THREE.CylinderGeometry;
   private readonly rocketMat: THREE.MeshBasicMaterial;
+  private readonly grenadeBodyGeo: THREE.SphereGeometry;
+  private readonly grenadeBodyMat: THREE.MeshStandardMaterial;
+  private readonly grenadePinGeo: THREE.CylinderGeometry;
+  private readonly grenadePinMat: THREE.MeshStandardMaterial;
   private readonly expGeo: THREE.SphereGeometry;
   private readonly expMat: THREE.MeshBasicMaterial;
   private readonly expCoreMat: THREE.MeshBasicMaterial;
@@ -127,6 +211,8 @@ export class PlayerController {
   // Physics state
   private grounded = true;
   private onMetalSurface = false;
+  private crouching = false;
+  private crouchFactor = 0;
   private coyoteTimer = 0;
   private jumpBufferTimer = 0;
   private jumpPadCooldown = 0;
@@ -135,27 +221,34 @@ export class PlayerController {
   private sprinting = false;
   private cameraShake = 0;
 
-  // 8-Weapon Arsenal state
+  // 11-Weapon Futuristic Arsenal state (10 Guns + Slot 11 Tactical Knife)
   private activeWeapon: WeaponId = 'ar';
+  private dualShotLeft = false;
   private readonly magAmmo: Record<WeaponId, number> = {
     ar: WEAPON_SPECS.ar.magSize,
-    smg: WEAPON_SPECS.smg.magSize,
-    shotgun: WEAPON_SPECS.shotgun.magSize,
     sniper: WEAPON_SPECS.sniper.magSize,
-    rocket: WEAPON_SPECS.rocket.magSize,
+    shotgun: WEAPON_SPECS.shotgun.magSize,
+    plasma: WEAPON_SPECS.plasma.magSize,
     pistol: WEAPON_SPECS.pistol.magSize,
+    minigun: WEAPON_SPECS.minigun.magSize,
+    rocket: WEAPON_SPECS.rocket.magSize,
+    thunderbolt: WEAPON_SPECS.thunderbolt.magSize,
     burst: WEAPON_SPECS.burst.magSize,
-    dmr: WEAPON_SPECS.dmr.magSize,
+    smg: WEAPON_SPECS.smg.magSize,
+    knife: WEAPON_SPECS.knife.magSize,
   };
   private readonly reserveAmmo: Record<WeaponId, number> = {
     ar: WEAPON_SPECS.ar.maxReserve,
-    smg: WEAPON_SPECS.smg.maxReserve,
-    shotgun: WEAPON_SPECS.shotgun.maxReserve,
     sniper: WEAPON_SPECS.sniper.maxReserve,
-    rocket: WEAPON_SPECS.rocket.maxReserve,
+    shotgun: WEAPON_SPECS.shotgun.maxReserve,
+    plasma: WEAPON_SPECS.plasma.maxReserve,
     pistol: WEAPON_SPECS.pistol.maxReserve,
+    minigun: WEAPON_SPECS.minigun.maxReserve,
+    rocket: WEAPON_SPECS.rocket.maxReserve,
+    thunderbolt: WEAPON_SPECS.thunderbolt.maxReserve,
     burst: WEAPON_SPECS.burst.maxReserve,
-    dmr: WEAPON_SPECS.dmr.maxReserve,
+    smg: WEAPON_SPECS.smg.maxReserve,
+    knife: 0,
   };
 
   private fireCooldown = 0;
@@ -204,22 +297,40 @@ export class PlayerController {
       this.sparks.push({ mesh: m, vel: new THREE.Vector3(), life: 0 });
     }
 
-    const tracerMat = new THREE.LineBasicMaterial({
-      color: 0xffd28a,
-      transparent: true,
-      opacity: 0.78,
-    });
-    this.disposables.push(tracerMat);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 12; i++) {
+      const mat = new THREE.LineBasicMaterial({
+        color: 0xffd28a,
+        transparent: true,
+        opacity: 0.85,
+      });
+      this.disposables.push(mat);
       const positions = new Float32Array(6);
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       this.disposables.push(geo);
-      const line = new THREE.Line(geo, tracerMat);
+      const line = new THREE.Line(geo, mat);
       line.visible = false;
       line.frustumCulled = false;
       scene.add(line);
-      this.tracers.push({ line, positions, life: 0 });
+      this.tracers.push({ line, mat, positions, life: 0 });
+    }
+
+    const lightningMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.96,
+    });
+    this.disposables.push(lightningMat);
+    for (let i = 0; i < 8; i++) {
+      const positions = new Float32Array(7 * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      this.disposables.push(geo);
+      const line = new THREE.Line(geo, lightningMat);
+      line.visible = false;
+      line.frustumCulled = false;
+      scene.add(line);
+      this.lightningArcs.push({ line, positions, life: 0 });
     }
 
     const flareGeo = new THREE.CircleGeometry(0.14, 12);
@@ -260,6 +371,18 @@ export class PlayerController {
     this.rocketGeo = new THREE.CylinderGeometry(0.055, 0.065, 0.42, 10);
     this.rocketGeo.rotateX(Math.PI / 2);
     this.rocketMat = new THREE.MeshBasicMaterial({ color: 0xff9d3b });
+    this.grenadeBodyGeo = new THREE.SphereGeometry(0.11, 10, 8);
+    this.grenadeBodyMat = new THREE.MeshStandardMaterial({
+      color: 0x455638,
+      roughness: 0.65,
+      metalness: 0.2,
+    });
+    this.grenadePinGeo = new THREE.CylinderGeometry(0.035, 0.04, 0.06, 8);
+    this.grenadePinMat = new THREE.MeshStandardMaterial({
+      color: 0xd49b38,
+      roughness: 0.4,
+      metalness: 0.7,
+    });
     this.expGeo = new THREE.SphereGeometry(1, 16, 12);
     this.expMat = new THREE.MeshBasicMaterial({
       color: 0xff6b1a,
@@ -278,10 +401,55 @@ export class PlayerController {
     this.disposables.push(
       this.rocketGeo,
       this.rocketMat,
+      this.grenadeBodyGeo,
+      this.grenadeBodyMat,
+      this.grenadePinGeo,
+      this.grenadePinMat,
       this.expGeo,
       this.expMat,
       this.expCoreMat
     );
+  }
+
+  private getEffectiveAttachments(id: WeaponId): WeaponAttachmentLoadout {
+    return {
+      ...DEFAULT_ATTACHMENTS,
+      ...(this.loadout.weaponAttachments[id] ?? {}),
+      ...(this.fieldUpgrades[id] ?? {}),
+    };
+  }
+
+  private getEffectiveSpec(id: WeaponId): WeaponSpec {
+    return resolveEffectiveWeaponSpec(id, this.getEffectiveAttachments(id));
+  }
+
+  private getMaxMedkits(): number {
+    return this.backpackLevel === 3 ? 6 : this.backpackLevel === 2 ? 4 : 2;
+  }
+
+  private getMaxGrenades(): number {
+    return this.backpackLevel === 3 ? 4 : this.backpackLevel === 2 ? 3 : 2;
+  }
+
+  private syncActiveWeaponVisual(): void {
+    const skin = this.loadout.weaponSkins[this.activeWeapon] ?? 'standard';
+    const att = this.getEffectiveAttachments(this.activeWeapon);
+    this.weapon.applyCustomization(
+      this.activeWeapon,
+      skin,
+      att,
+      this.loadout.outfit.jacket
+    );
+  }
+
+  public setLoadout(loadout: PlayerLoadout): void {
+    this.loadout = {
+      ...loadout,
+      outfit: { ...loadout.outfit },
+      weaponSkins: { ...loadout.weaponSkins },
+      weaponAttachments: { ...loadout.weaponAttachments },
+    };
+    this.syncActiveWeaponVisual();
   }
 
   public setSettings(fov: number, sensitivity: number): void {
@@ -297,6 +465,38 @@ export class PlayerController {
     cb: ((killerName: string, weaponShort: string) => void) | undefined
   ): void {
     this.onPlayerDeath = cb;
+  }
+
+  public setMultiplayerCallbacks(callbacks: {
+    onRemotePlayerHit?: (
+      targetId: string,
+      hitZone: 'head' | 'body',
+      weaponId: WeaponId,
+      hitPoint: THREE.Vector3
+    ) => void;
+    onLocalWeaponFire?: (
+      weaponId: WeaponId,
+      start: THREE.Vector3,
+      end: THREE.Vector3
+    ) => void;
+    onRemoteSplash?: (
+      center: THREE.Vector3,
+      radius: number,
+      damage: number,
+      weaponId: WeaponId
+    ) => void;
+  }): void {
+    this.onRemotePlayerHit = callbacks.onRemotePlayerHit;
+    this.onLocalWeaponFire = callbacks.onLocalWeaponFire;
+    this.onRemoteSplash = callbacks.onRemoteSplash;
+  }
+
+  public setAllowRespawn(enabled: boolean): void {
+    this.allowRespawn = enabled;
+  }
+
+  public isPlayerEliminated(): boolean {
+    return this.isEliminated;
   }
 
   public isAlive(): boolean {
@@ -315,6 +515,113 @@ export class PlayerController {
     return this.spawnProtection;
   }
 
+  public getBestKillStreak(): number {
+    return this.bestKillStreak;
+  }
+
+  public getActiveWeaponId(): WeaponId {
+    return this.activeWeapon;
+  }
+
+  public isCrouching(): boolean {
+    return this.crouching;
+  }
+
+  public registerKill(killsDelta = 1): void {
+    if (killsDelta <= 0) return;
+    this.killStreak += killsDelta;
+    if (this.killStreak > this.bestKillStreak) {
+      this.bestKillStreak = this.killStreak;
+    }
+    this.killStreakTimer = 5.5;
+    if (this.killStreak >= 5) {
+      this.killStreakLabel = `TITAN RAMPAGE ×${this.killStreak}`;
+    } else if (this.killStreak === 4) {
+      this.killStreakLabel = 'MEGA KILL';
+    } else if (this.killStreak === 3) {
+      this.killStreakLabel = 'TRIPLE KILL';
+    } else if (this.killStreak === 2) {
+      this.killStreakLabel = 'DOUBLE KILL';
+    } else {
+      this.killStreakLabel = null;
+    }
+  }
+
+  public notifyRemoteHitConfirmed(
+    amount: number,
+    headshot: boolean,
+    killed: boolean,
+    worldPos?: THREE.Vector3
+  ): void {
+    if (amount > 0) {
+      this.shotsHit++;
+      this.damageDealt += amount;
+      if (headshot) this.headshots++;
+      if (worldPos) {
+        this.spawnDamagePopup(worldPos, amount, headshot);
+      }
+    }
+    if (killed) {
+      this.registerKill(1);
+    }
+    this.hitMarker = killed ? 'kill' : headshot ? 'head' : 'body';
+    this.hitMarkerTimer = killed ? 0.34 : 0.22;
+    this.audio.playHitmarker(headshot);
+    if (killed) this.audio.playKillConfirm();
+  }
+
+  public spawnDamagePopup(
+    worldPos: THREE.Vector3,
+    amount: number,
+    headshot: boolean
+  ): void {
+    if (amount <= 0) return;
+    const projected = worldPos.clone().project(this.camera);
+    let xPct = 50 + (Math.random() - 0.5) * 6;
+    let yPct = 45 + (Math.random() - 0.5) * 5;
+    if (projected.z < 1) {
+      xPct = THREE.MathUtils.clamp((projected.x * 0.5 + 0.5) * 100 + (Math.random() - 0.5) * 3, 18, 82);
+      yPct = THREE.MathUtils.clamp((-projected.y * 0.5 + 0.5) * 100 - 3, 16, 76);
+    }
+    this.damagePopups.push({
+      id: this.nextDamagePopupId++,
+      amount: Math.round(amount),
+      headshot,
+      xPct,
+      yPct,
+      ttl: 0.85,
+    });
+    if (this.damagePopups.length > 8) {
+      this.damagePopups.shift();
+    }
+  }
+
+  public applyZoneDamage(rawAmount: number): boolean {
+    if (this.isDead || rawAmount <= 0) return false;
+    this.zoneDamageCarry += rawAmount;
+    if (this.zoneDamageCarry < 1) return false;
+    const dmg = Math.floor(this.zoneDamageCarry);
+    this.zoneDamageCarry -= dmg;
+    this.health = Math.max(0, this.health - dmg);
+    this.damageFlash = Math.max(this.damageFlash, 0.42);
+    if (this.health <= 0) {
+      this.isDead = true;
+      this.isEliminated = !this.allowRespawn;
+      this.respawnTimer = this.allowRespawn ? RESPAWN_DELAY_SEC : 999;
+      this.deaths++;
+      this.killStreak = 0;
+      this.killStreakLabel = null;
+      this.crouching = false;
+      this.crouchFactor = 0;
+      this.clearInputs();
+      this.burstRemaining = 0;
+      this.reloading = false;
+      this.onPlayerDeath?.('SAFE ZONE', 'RADIATION');
+      return true;
+    }
+    return false;
+  }
+
   public takeDamage(
     amount: number,
     attackerPos: THREE.Vector3,
@@ -331,7 +638,6 @@ export class PlayerController {
     this.damageFlash = 1.0;
     this.cameraShake = Math.min(0.14, this.cameraShake + 0.075);
 
-    // Directional hit angle relative to camera forward
     const dx = attackerPos.x - this.position.x;
     const dz = attackerPos.z - this.position.z;
     const fwdX = -Math.sin(this.yaw);
@@ -346,8 +652,13 @@ export class PlayerController {
 
     if (res.killed) {
       this.isDead = true;
-      this.respawnTimer = RESPAWN_DELAY_SEC;
+      this.isEliminated = !this.allowRespawn;
+      this.respawnTimer = this.allowRespawn ? RESPAWN_DELAY_SEC : 999;
       this.deaths++;
+      this.killStreak = 0;
+      this.killStreakLabel = null;
+      this.crouching = false;
+      this.crouchFactor = 0;
       this.clearInputs();
       this.burstRemaining = 0;
       this.reloading = false;
@@ -364,7 +675,9 @@ export class PlayerController {
     this.pitch = -0.02;
     this.health = MAX_HEALTH;
     this.armor = MAX_ARMOR;
+    this.currentMaxArmor = MAX_ARMOR;
     this.isDead = false;
+    this.isEliminated = false;
     this.respawnTimer = 0;
     this.spawnProtection = SPAWN_PROTECTION_SEC;
     this.damageFlash = 0;
@@ -372,10 +685,13 @@ export class PlayerController {
     this.hitMarkerTimer = 0;
     this.reloading = false;
     this.burstRemaining = 0;
-    const spec = WEAPON_SPECS[this.activeWeapon];
-    if (this.magAmmo[this.activeWeapon] <= 0) {
+    this.crouching = false;
+    this.crouchFactor = 0;
+    const spec = this.getEffectiveSpec(this.activeWeapon);
+    if (this.magAmmo[this.activeWeapon] <= 0 && spec.fireMode !== 'MELEE') {
       this.magAmmo[this.activeWeapon] = spec.magSize;
     }
+    this.syncActiveWeaponVisual();
     this.clearInputs();
   }
 
@@ -384,14 +700,34 @@ export class PlayerController {
     this.shotsHit = 0;
     this.headshots = 0;
     this.deaths = 0;
+    this.damageDealt = 0;
+    this.killStreak = 0;
+    this.bestKillStreak = 0;
+    this.killStreakTimer = 0;
+    this.killStreakLabel = null;
+    this.damagePopups.length = 0;
+    this.zoneDamageCarry = 0;
+    this.isEliminated = false;
+    this.fieldUpgrades = {};
+    this.backpackLevel = 1;
+    this.medkits = 1;
+    this.grenades = 1;
+    this.currentMaxArmor = MAX_ARMOR;
     for (const id of WEAPON_ORDER) {
-      this.magAmmo[id] = WEAPON_SPECS[id].magSize;
-      this.reserveAmmo[id] = WEAPON_SPECS[id].maxReserve;
+      const spec = this.getEffectiveSpec(id);
+      this.magAmmo[id] = spec.magSize;
+      this.reserveAmmo[id] = spec.maxReserve;
     }
-    this.activeWeapon = 'ar';
+    this.activeWeapon = this.loadout.primaryWeapon || 'ar';
     this.switchTimer = 0;
     this.pickupNotice = null;
     this.pickupNoticeTimer = 0;
+    this.lootPrompt = null;
+    this.nearbyLoot = null;
+    for (const g of this.activeGrenades) {
+      this.scene.remove(g.mesh);
+    }
+    this.activeGrenades.length = 0;
     this.respawnAt(sp);
   }
 
@@ -401,12 +737,14 @@ export class PlayerController {
 
   public switchWeapon(id: WeaponId): void {
     if (id === this.activeWeapon) return;
+    const spec = this.getEffectiveSpec(id);
     this.activeWeapon = id;
     this.reloading = false;
     this.reloadTimer = 0;
     this.burstRemaining = 0;
-    this.switchDuration = WEAPON_SPECS[id].switchDuration;
+    this.switchDuration = spec.switchDuration;
     this.switchTimer = this.switchDuration;
+    this.syncActiveWeaponVisual();
     this.audio.playSwitch();
   }
 
@@ -416,16 +754,171 @@ export class PlayerController {
     this.switchWeapon(WEAPON_ORDER[nextIdx]);
   }
 
+  public toggleCrouch(): void {
+    if (this.crouching) {
+      if (this.hasHeadroomForStand()) {
+        this.crouching = false;
+      }
+    } else {
+      this.crouching = true;
+    }
+  }
+
+  private hasHeadroomForStand(): boolean {
+    for (const b of this.arena.collision.boxes) {
+      if (
+        this.position.x + PLAYER_RADIUS > b.minX &&
+        this.position.x - PLAYER_RADIUS < b.maxX &&
+        this.position.z + PLAYER_RADIUS > b.minZ &&
+        this.position.z - PLAYER_RADIUS < b.maxZ
+      ) {
+        if (b.minY >= this.position.y + 0.5 && b.minY < this.position.y + STAND_HEIGHT) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  public triggerMelee(): void {
+    if (this.isDead || this.meleeCooldown > 0) return;
+    if (this.activeWeapon !== 'knife') {
+      this.switchWeapon('knife');
+      this.switchTimer = 0.08;
+    }
+    this.performMeleeSlash();
+  }
+
+  private performMeleeSlash(): void {
+    if (this.meleeCooldown > 0) return;
+    const spec = WEAPON_SPECS.knife;
+    this.meleeCooldown = spec.fireInterval;
+    this.fireCooldown = spec.fireInterval;
+    this.weapon.triggerMeleeSwing();
+    this.audio.playKnifeSlash();
+
+    _rayOrigin.copy(this.camera.position);
+    _rayDir.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    this.raycaster.set(_rayOrigin, _rayDir);
+    this.raycaster.far = spec.meleeRange ?? 2.85;
+    const hits = this.raycaster.intersectObjects(this.arena.shootables, false);
+    if (hits.length > 0) {
+      const hitObj = hits[0].object;
+      const remoteId = hitObj.userData?.remotePlayerId as string | undefined;
+      if (remoteId && this.onRemotePlayerHit) {
+        const zone = hitObj.userData?.hitZone === 'head' ? 'head' : 'body';
+        this.onRemotePlayerHit(remoteId, zone, 'knife', hits[0].point);
+        this.spawnSparks(hits[0].point, 6);
+        return;
+      }
+      const botId = hitObj.userData?.botId as string | undefined;
+      if (botId && this.botManager) {
+        const zone = hitObj.userData?.hitZone === 'head' ? 'head' : 'body';
+        const rep = this.botManager.applyHitToBot(
+          botId,
+          zone,
+          'knife',
+          this.position,
+          true
+        );
+        if (rep && !rep.blockedBySpawnProtection) {
+          this.shotsHit++;
+          this.damageDealt += rep.damageApplied;
+          if (rep.headshot) this.headshots++;
+          this.spawnDamagePopup(hits[0].point, rep.damageApplied, rep.headshot);
+          if (rep.killed) this.registerKill(1);
+          this.hitMarker = rep.killed ? 'kill' : rep.headshot ? 'head' : 'body';
+          this.hitMarkerTimer = rep.killed ? 0.34 : 0.22;
+          this.audio.playHitmarker(rep.headshot);
+          if (rep.killed) this.audio.playKillConfirm();
+          this.spawnSparks(hits[0].point, 6);
+        }
+        return;
+      }
+      const barrelId = hitObj.userData?.barrelId;
+      if (typeof barrelId === 'number') {
+        const barrel = this.arena.barrels[barrelId];
+        if (barrel) this.damageBarrel(barrel, spec.damage);
+      }
+      this.audio.playHitImpact(Boolean(hitObj.userData?.isMetal), hits[0].distance);
+      this.spawnSparks(hits[0].point, 4);
+    }
+  }
+
+  public throwGrenade(): void {
+    if (this.isDead || this.grenades <= 0 || this.grenadeThrowCooldown > 0) return;
+    this.grenades--;
+    this.grenadeThrowCooldown = 0.65;
+    this.audio.playGrenadePin();
+
+    const gGroup = new THREE.Group();
+    const body = new THREE.Mesh(this.grenadeBodyGeo, this.grenadeBodyMat);
+    const cap = new THREE.Mesh(this.grenadePinGeo, this.grenadePinMat);
+    cap.position.y = 0.11;
+    gGroup.add(body, cap);
+
+    _rayDir.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    const startPos = this.camera.position.clone().addScaledVector(_rayDir, 0.55);
+    gGroup.position.copy(startPos);
+    this.scene.add(gGroup);
+
+    const throwVel = _rayDir.clone().multiplyScalar(19.5);
+    throwVel.y += 3.6;
+
+    this.activeGrenades.push({
+      mesh: gGroup,
+      pos: startPos,
+      vel: throwVel,
+      fuse: 2.0,
+    });
+    this.pickupNotice = `FRAG THROWN · ${this.grenades} LEFT`;
+    this.pickupNoticeTimer = 1.4;
+  }
+
+  public useMedkit(): void {
+    if (this.isDead) return;
+    if (this.medkits <= 0) {
+      this.pickupNotice = 'NO MEDKITS IN BACKPACK';
+      this.pickupNoticeTimer = 1.3;
+      return;
+    }
+    if (this.health >= MAX_HEALTH) {
+      this.pickupNotice = 'HEALTH ALREADY FULL';
+      this.pickupNoticeTimer = 1.2;
+      return;
+    }
+    this.medkits--;
+    this.health = Math.min(MAX_HEALTH, this.health + 45);
+    this.audio.playHeal();
+    this.pickupNotice = `+45 HP MEDKIT USED (${this.medkits} LEFT)`;
+    this.pickupNoticeTimer = 1.8;
+  }
+
+  public interactLoot(): void {
+    if (this.isDead || !this.nearbyLoot) return;
+    this.collectPickup(this.nearbyLoot, true);
+  }
+
   public handleKeyDown(code: string): void {
     this.keys.add(code);
     if (code === 'Space') this.jumpBufferTimer = JUMP_BUFFER_TIME;
     if (code === 'KeyR') this.startReload();
-    if (code.startsWith('Digit')) {
-      const n = parseInt(code.slice(5), 10);
-      if (n >= 1 && n <= WEAPON_ORDER.length) {
-        this.switchWeapon(WEAPON_ORDER[n - 1]);
-      }
-    }
+    if (code === 'KeyC' || code === 'ControlLeft') this.toggleCrouch();
+    if (code === 'KeyG') this.throwGrenade();
+    if (code === 'KeyH') this.useMedkit();
+    if (code === 'KeyV') this.triggerMelee();
+    if (code === 'KeyF') this.interactLoot();
+    if (code === 'Digit1') this.switchWeapon(WEAPON_ORDER[0]);
+    if (code === 'Digit2') this.switchWeapon(WEAPON_ORDER[1]);
+    if (code === 'Digit3') this.switchWeapon(WEAPON_ORDER[2]);
+    if (code === 'Digit4') this.switchWeapon(WEAPON_ORDER[3]);
+    if (code === 'Digit5') this.switchWeapon(WEAPON_ORDER[4]);
+    if (code === 'Digit6') this.switchWeapon(WEAPON_ORDER[5]);
+    if (code === 'Digit7') this.switchWeapon(WEAPON_ORDER[6]);
+    if (code === 'Digit8') this.switchWeapon(WEAPON_ORDER[7]);
+    if (code === 'Digit9') this.switchWeapon(WEAPON_ORDER[8]);
+    if (code === 'Digit0') this.switchWeapon(WEAPON_ORDER[9]);
+    if (code === 'Minus') this.switchWeapon(WEAPON_ORDER[10]);
   }
 
   public handleKeyUp(code: string): void {
@@ -445,7 +938,7 @@ export class PlayerController {
   }
 
   public handleMouseMove(dx: number, dy: number): void {
-    const fovRatio = WEAPON_SPECS[this.activeWeapon].adsFovRatio;
+    const fovRatio = this.getEffectiveSpec(this.activeWeapon).adsFovRatio;
     const adsScale = THREE.MathUtils.lerp(
       1.0,
       Math.max(0.28, fovRatio * 0.85),
@@ -476,16 +969,17 @@ export class PlayerController {
   }
 
   public addTouchLook(dx: number, dy: number): void {
-    const fovRatio = WEAPON_SPECS[this.activeWeapon].adsFovRatio;
+    const fovRatio = this.getEffectiveSpec(this.activeWeapon).adsFovRatio;
     const adsScale = THREE.MathUtils.lerp(
       1.0,
       Math.max(0.3, fovRatio * 0.85),
       this.weapon.getAdsFactor()
     );
-    const factor = 0.0042 * this.sensitivity * adsScale;
-    this.yaw -= dx * factor;
+    const yawFactor = 0.0052 * this.sensitivity * adsScale;
+    const pitchFactor = 0.0040 * this.sensitivity * adsScale;
+    this.yaw -= dx * yawFactor;
     this.pitch = THREE.MathUtils.clamp(
-      this.pitch - dy * factor,
+      this.pitch - dy * pitchFactor,
       -Math.PI * 0.47,
       Math.PI * 0.47
     );
@@ -507,8 +1001,9 @@ export class PlayerController {
   }
 
   public startReload(): void {
-    const spec = WEAPON_SPECS[this.activeWeapon];
+    const spec = this.getEffectiveSpec(this.activeWeapon);
     if (
+      spec.fireMode === 'MELEE' ||
       this.reloading ||
       this.switchTimer > 0 ||
       this.magAmmo[this.activeWeapon] >= spec.magSize ||
@@ -520,6 +1015,14 @@ export class PlayerController {
     this.burstRemaining = 0;
     this.reloadTimer = 0;
     this.reloadStagePlayed = 0;
+  }
+
+  private getCurrentHeight(): number {
+    return THREE.MathUtils.lerp(STAND_HEIGHT, CROUCH_HEIGHT, this.crouchFactor);
+  }
+
+  private getCurrentEyeHeight(): number {
+    return THREE.MathUtils.lerp(STAND_EYE_HEIGHT, CROUCH_EYE_HEIGHT, this.crouchFactor);
   }
 
   private sampleSupportHeight(
@@ -570,7 +1073,6 @@ export class PlayerController {
       }
     }
 
-    // Playable ground plane safety backstop: ground at y=0 is solid everywhere inside arenaBounds
     const bnd = this.arena.collision.arenaBounds;
     if (
       x >= bnd.minX - 1.5 &&
@@ -586,6 +1088,7 @@ export class PlayerController {
   }
 
   private resolveVerticalHeadCollision(prevY: number): void {
+    const curH = this.getCurrentHeight();
     for (const b of this.arena.collision.boxes) {
       if (
         this.position.x + PLAYER_RADIUS > b.minX &&
@@ -595,11 +1098,11 @@ export class PlayerController {
       ) {
         if (
           this.velocity.y > 0 &&
-          this.position.y + PLAYER_HEIGHT > b.minY &&
-          prevY + PLAYER_HEIGHT <= b.maxY + 0.15 &&
+          this.position.y + curH > b.minY &&
+          prevY + curH <= b.maxY + 0.15 &&
           prevY < b.minY
         ) {
-          this.position.y = b.minY - PLAYER_HEIGHT;
+          this.position.y = b.minY - curH;
           this.velocity.y = 0;
         }
       }
@@ -608,40 +1111,152 @@ export class PlayerController {
 
   private resolveHorizontalCollisions(): void {
     const bnd = this.arena.collision.arenaBounds;
-    this.position.x = THREE.MathUtils.clamp(this.position.x, bnd.minX, bnd.maxX);
-    this.position.z = THREE.MathUtils.clamp(this.position.z, bnd.minZ, bnd.maxZ);
+    const curH = this.getCurrentHeight();
 
-    for (const b of this.arena.collision.boxes) {
-      if (
-        b.maxY <= this.position.y + 0.45 ||
-        b.minY >= this.position.y + PLAYER_HEIGHT
-      ) {
-        continue;
-      }
+    for (let iter = 0; iter < 3; iter++) {
+      this.position.x = THREE.MathUtils.clamp(this.position.x, bnd.minX, bnd.maxX);
+      this.position.z = THREE.MathUtils.clamp(this.position.z, bnd.minZ, bnd.maxZ);
 
-      const closestX = THREE.MathUtils.clamp(this.position.x, b.minX, b.maxX);
-      const closestZ = THREE.MathUtils.clamp(this.position.z, b.minZ, b.maxZ);
-      const dx = this.position.x - closestX;
-      const dz = this.position.z - closestZ;
-      const distSq = dx * dx + dz * dz;
-
-      if (distSq < PLAYER_RADIUS * PLAYER_RADIUS) {
-        if (distSq > 0.000001) {
-          const dist = Math.sqrt(distSq);
-          const overlap = PLAYER_RADIUS - dist;
-          this.position.x += (dx / dist) * overlap;
-          this.position.z += (dz / dist) * overlap;
-        } else {
-          const pushLeft = Math.abs(this.position.x - b.minX);
-          const pushRight = Math.abs(b.maxX - this.position.x);
-          const pushFront = Math.abs(this.position.z - b.minZ);
-          const pushBack = Math.abs(b.maxZ - this.position.z);
-          const minPush = Math.min(pushLeft, pushRight, pushFront, pushBack);
-          if (minPush === pushLeft) this.position.x = b.minX - PLAYER_RADIUS;
-          else if (minPush === pushRight) this.position.x = b.maxX + PLAYER_RADIUS;
-          else if (minPush === pushFront) this.position.z = b.minZ - PLAYER_RADIUS;
-          else this.position.z = b.maxZ + PLAYER_RADIUS;
+      for (const b of this.arena.collision.boxes) {
+        if (b.maxY <= this.position.y + 0.32 || b.minY >= this.position.y + curH) {
+          continue;
         }
+
+        const closestX = THREE.MathUtils.clamp(this.position.x, b.minX, b.maxX);
+        const closestZ = THREE.MathUtils.clamp(this.position.z, b.minZ, b.maxZ);
+        const dx = this.position.x - closestX;
+        const dz = this.position.z - closestZ;
+        const distSq = dx * dx + dz * dz;
+
+        if (distSq < PLAYER_RADIUS * PLAYER_RADIUS) {
+          if (distSq > 0.000001) {
+            const dist = Math.sqrt(distSq);
+            const overlap = PLAYER_RADIUS - dist;
+            this.position.x += (dx / dist) * overlap;
+            this.position.z += (dz / dist) * overlap;
+          } else {
+            const pushLeft = Math.abs(this.position.x - b.minX);
+            const pushRight = Math.abs(b.maxX - this.position.x);
+            const pushFront = Math.abs(this.position.z - b.minZ);
+            const pushBack = Math.abs(b.maxZ - this.position.z);
+            const minPush = Math.min(pushLeft, pushRight, pushFront, pushBack);
+            if (minPush === pushLeft) this.position.x = b.minX - PLAYER_RADIUS;
+            else if (minPush === pushRight) this.position.x = b.maxX + PLAYER_RADIUS;
+            else if (minPush === pushFront) this.position.z = b.minZ - PLAYER_RADIUS;
+            else this.position.z = b.maxZ + PLAYER_RADIUS;
+          }
+        }
+      }
+    }
+  }
+
+  private collectPickup(p: WeaponPickup, explicitInteract: boolean): void {
+    if (p.cooldown > 0) return;
+
+    if (p.kind === 'medkit') {
+      const maxMed = this.getMaxMedkits();
+      if (this.health < MAX_HEALTH) {
+        this.health = Math.min(MAX_HEALTH, this.health + 45);
+        p.cooldown = 12.0;
+        this.audio.playHeal();
+        this.pickupNotice = '+45 HEALTH RESTORED';
+        this.pickupNoticeTimer = 2.2;
+      } else if (this.medkits < maxMed) {
+        this.medkits++;
+        p.cooldown = 12.0;
+        this.audio.playPickup();
+        this.pickupNotice = `MEDKIT STORED (${this.medkits}/${maxMed})`;
+        this.pickupNoticeTimer = 2.0;
+      }
+    } else if (p.kind === 'armor') {
+      const tier = p.tier ?? 1;
+      const cap = tier === 3 ? 150 : tier === 2 ? 125 : MAX_ARMOR;
+      const gain = tier === 3 ? 85 : tier === 2 ? 65 : 50;
+      if (cap > this.currentMaxArmor) this.currentMaxArmor = cap;
+      if (this.armor < this.currentMaxArmor) {
+        this.armor = Math.min(this.currentMaxArmor, this.armor + gain);
+        p.cooldown = 14.0;
+        this.audio.playPickup();
+        this.pickupNotice = `LVL ${tier} ARMOR EQUIPPED (${Math.round(this.armor)})`;
+        this.pickupNoticeTimer = 2.2;
+      }
+    } else if (p.kind === 'ammo') {
+      let refilled = false;
+      for (const id of WEAPON_ORDER) {
+        const sp = this.getEffectiveSpec(id);
+        if (sp.maxReserve > 0 && this.reserveAmmo[id] < sp.maxReserve) {
+          this.reserveAmmo[id] = sp.maxReserve;
+          refilled = true;
+        }
+      }
+      if (refilled || explicitInteract) {
+        p.cooldown = 10.0;
+        this.audio.playPickup();
+        this.pickupNotice = 'ARSENAL AMMO RESUPPLIED';
+        this.pickupNoticeTimer = 2.0;
+      }
+    } else if (p.kind === 'grenade') {
+      const maxG = this.getMaxGrenades();
+      if (this.grenades < maxG) {
+        this.grenades = Math.min(maxG, this.grenades + 2);
+        p.cooldown = 14.0;
+        this.audio.playPickup();
+        this.pickupNotice = `+2 FRAG GRENADES (${this.grenades}/${maxG})`;
+        this.pickupNoticeTimer = 2.0;
+      }
+    } else if (p.kind === 'backpack') {
+      const tier = p.tier ?? 2;
+      if (tier > this.backpackLevel || explicitInteract) {
+        if (tier > this.backpackLevel) this.backpackLevel = tier;
+        this.medkits = Math.min(this.getMaxMedkits(), this.medkits + 1);
+        this.grenades = Math.min(this.getMaxGrenades(), this.grenades + 1);
+        p.cooldown = 18.0;
+        this.audio.playLootOpen();
+        this.pickupNotice = `BACKPACK LV.${this.backpackLevel} (+MEDKIT & FRAG)`;
+        this.pickupNoticeTimer = 2.4;
+      }
+    } else if (p.kind === 'attachment') {
+      const wid = this.activeWeapon === 'knife' ? this.loadout.primaryWeapon : this.activeWeapon;
+      const cur = this.getEffectiveAttachments(wid);
+      this.fieldUpgrades[wid] = {
+        optic: cur.optic === 'standard' ? 'holo' : 'scope2x',
+        grip: 'foregrip',
+        magazine: 'extended',
+        stock: 'tactical',
+      };
+      const updatedSpec = this.getEffectiveSpec(wid);
+      this.magAmmo[wid] = Math.min(updatedSpec.magSize, this.magAmmo[wid] + 6);
+      this.syncActiveWeaponVisual();
+      p.cooldown = 16.0;
+      this.audio.playLootOpen();
+      this.pickupNotice = `${updatedSpec.shortName} TACTICAL UPGRADE`;
+      this.pickupNoticeTimer = 2.4;
+    } else if (p.kind === 'supply_crate') {
+      if (this.backpackLevel < 2) this.backpackLevel = 2;
+      this.currentMaxArmor = Math.max(this.currentMaxArmor, 125);
+      this.armor = Math.min(this.currentMaxArmor, this.armor + 45);
+      this.health = Math.min(MAX_HEALTH, this.health + 25);
+      this.medkits = Math.min(this.getMaxMedkits(), this.medkits + 1);
+      this.grenades = Math.min(this.getMaxGrenades(), this.grenades + 1);
+      const sp = this.getEffectiveSpec(this.activeWeapon);
+      if (sp.maxReserve > 0) {
+        this.reserveAmmo[this.activeWeapon] = sp.maxReserve;
+      }
+      p.cooldown = 20.0;
+      this.audio.playLootOpen();
+      this.pickupNotice = 'SUPPLY CRATE LOOTED (+ARMOR +MEDKIT +FRAG)';
+      this.pickupNoticeTimer = 2.5;
+    } else if (p.kind === 'weapon' && p.weaponId) {
+      const spec = this.getEffectiveSpec(p.weaponId);
+      if (!spec) return;
+      this.magAmmo[p.weaponId] = spec.magSize;
+      this.reserveAmmo[p.weaponId] = spec.maxReserve;
+      p.cooldown = 10.0;
+      this.audio.playPickup();
+      this.pickupNotice = `${spec.name} RESUPPLIED`;
+      this.pickupNoticeTimer = 2.4;
+      if (this.activeWeapon !== p.weaponId) {
+        this.switchWeapon(p.weaponId);
       }
     }
   }
@@ -686,9 +1301,14 @@ export class PlayerController {
     m.visible = true;
   }
 
-  private spawnTracer(start: THREE.Vector3, end: THREE.Vector3): void {
+  private spawnTracer(
+    start: THREE.Vector3,
+    end: THREE.Vector3,
+    colorHex = 0xffd28a
+  ): void {
     for (const t of this.tracers) {
       if (t.life <= 0) {
+        t.mat.color.setHex(colorHex);
         t.positions[0] = start.x;
         t.positions[1] = start.y;
         t.positions[2] = start.z;
@@ -697,7 +1317,29 @@ export class PlayerController {
         t.positions[5] = end.z;
         t.line.geometry.attributes.position.needsUpdate = true;
         t.line.visible = true;
-        t.life = 0.045;
+        t.life = 0.055;
+        return;
+      }
+    }
+  }
+
+  private spawnLightningArc(start: THREE.Vector3, end: THREE.Vector3): void {
+    for (const arc of this.lightningArcs) {
+      if (arc.life <= 0) {
+        const segments = 6;
+        for (let i = 0; i <= segments; i++) {
+          const t = i / segments;
+          const jitter = i === 0 || i === segments ? 0 : 0.28;
+          arc.positions[i * 3] =
+            THREE.MathUtils.lerp(start.x, end.x, t) + (Math.random() - 0.5) * jitter;
+          arc.positions[i * 3 + 1] =
+            THREE.MathUtils.lerp(start.y, end.y, t) + (Math.random() - 0.5) * jitter;
+          arc.positions[i * 3 + 2] =
+            THREE.MathUtils.lerp(start.z, end.z, t) + (Math.random() - 0.5) * jitter;
+        }
+        arc.line.geometry.attributes.position.needsUpdate = true;
+        arc.line.visible = true;
+        arc.life = 0.14;
         return;
       }
     }
@@ -706,7 +1348,8 @@ export class PlayerController {
   private triggerExplosion(
     center: THREE.Vector3,
     radius: number,
-    damage: number
+    damage: number,
+    weaponLabel = 'EXPLOSIVE'
   ): void {
     this.audio.playExplosion();
     this.spawnSparks(center, 22);
@@ -752,20 +1395,32 @@ export class PlayerController {
         center,
         radius,
         damage,
-        'EXPLOSIVE',
+        weaponLabel,
         true
       );
       if (botHits.length > 0) {
         this.shotsHit++;
-        const anyKill = botHits.some((r) => r.killed);
+        let killsThisBlast = 0;
+        for (const r of botHits) {
+          this.damageDealt += r.damageApplied;
+          if (r.killed) killsThisBlast++;
+          this.spawnDamagePopup(center, r.damageApplied, false);
+        }
+        if (killsThisBlast > 0) this.registerKill(killsThisBlast);
+        const anyKill = killsThisBlast > 0;
         this.hitMarker = anyKill ? 'kill' : 'body';
         this.hitMarkerTimer = anyKill ? 0.34 : 0.22;
         this.audio.playHitmarker(false);
         if (anyKill) this.audio.playKillConfirm();
       }
     }
+    this.onRemoteSplash?.(
+      center.clone(),
+      radius,
+      damage,
+      weaponLabel === 'M67 FRAG' ? 'rocket' : 'rocket'
+    );
 
-    // Self / player splash damage check
     if (!this.isDead && this.spawnProtection <= 0) {
       const playerCenter = _stepVec.set(
         this.position.x,
@@ -792,12 +1447,17 @@ export class PlayerController {
       barrel.mesh.visible = false;
       barrel.collider.minY = 999;
       barrel.collider.maxY = 999;
-      this.triggerExplosion(barrel.position, 6.5, 110);
+      this.triggerExplosion(barrel.position, 6.5, 110, 'BARREL');
     }
   }
 
   private fireSingleRound(): void {
-    const spec = WEAPON_SPECS[this.activeWeapon];
+    const spec = this.getEffectiveSpec(this.activeWeapon);
+    if (spec.fireMode === 'MELEE') {
+      this.performMeleeSlash();
+      return;
+    }
+
     if (this.magAmmo[this.activeWeapon] <= 0) {
       this.audio.playDryFire();
       this.fireCooldown = 0.22;
@@ -815,13 +1475,17 @@ export class PlayerController {
     this.audio.playWeaponFire(this.activeWeapon);
 
     _rayOrigin.copy(this.camera.position);
+    let muzzleX = 0.14 * (1 - this.weapon.getAdsFactor());
+    if (spec.isDualWield) {
+      this.dualShotLeft = !this.dualShotLeft;
+      muzzleX = this.dualShotLeft ? -0.15 : 0.15;
+    }
     const muzzleOffset = _right
-      .set(0.14 * (1 - this.weapon.getAdsFactor()), -0.09, -0.58)
+      .set(muzzleX, -0.09, -0.58)
       .applyQuaternion(this.camera.quaternion)
       .add(this.camera.position);
 
     if (spec.projectileSpeed) {
-      // Launch physical flying rocket
       _rayDir
         .set(0, 0, -1)
         .applyQuaternion(this.camera.quaternion)
@@ -839,20 +1503,25 @@ export class PlayerController {
         vel: _rayDir.clone().multiplyScalar(spec.projectileSpeed),
         life: 4.0,
       });
+      this.onLocalWeaponFire?.(
+        this.activeWeapon,
+        muzzleOffset.clone(),
+        muzzleOffset.clone().addScaledVector(_rayDir, 45)
+      );
       return;
     }
 
-    // Hitscan pellets / bullet raycast
-    const spread = THREE.MathUtils.lerp(
-      spec.hipSpread,
-      spec.adsSpread,
-      this.weapon.getAdsFactor()
-    );
+    const crouchTighten = this.crouching ? 0.72 : 1.0;
+    const spread =
+      THREE.MathUtils.lerp(spec.hipSpread, spec.adsSpread, this.weapon.getAdsFactor()) *
+      crouchTighten;
 
     let shotConnected = false;
     let headshotConnected = false;
-    let anyKill = false;
+    let killsThisShot = 0;
     let protectedHit = false;
+    let totalHitDmg = 0;
+    let popupWorldPt: THREE.Vector3 | null = null;
 
     for (let p = 0; p < spec.pellets; p++) {
       _rayDir
@@ -873,10 +1542,25 @@ export class PlayerController {
           ? hits[0].point
           : _rayOrigin.clone().addScaledVector(_rayDir, 120);
 
-      this.spawnTracer(muzzleOffset, endPoint);
+      if (this.activeWeapon === 'thunderbolt') {
+        this.spawnLightningArc(muzzleOffset, endPoint);
+      } else {
+        this.spawnTracer(muzzleOffset, endPoint, spec.glowColor);
+      }
+      if (p === 0) {
+        this.onLocalWeaponFire?.(this.activeWeapon, muzzleOffset.clone(), endPoint.clone());
+      }
 
       if (hits.length > 0) {
         const hitObj = hits[0].object;
+        const remoteId = hitObj.userData?.remotePlayerId as string | undefined;
+        if (remoteId && this.onRemotePlayerHit) {
+          const zone = hitObj.userData?.hitZone === 'head' ? 'head' : 'body';
+          this.onRemotePlayerHit(remoteId, zone, this.activeWeapon, hits[0].point);
+          this.spawnSparks(hits[0].point, spec.pellets > 1 ? 2 : 5);
+          continue;
+        }
+
         const botId = hitObj.userData?.botId as string | undefined;
         if (botId && this.botManager) {
           const zone = hitObj.userData?.hitZone === 'head' ? 'head' : 'body';
@@ -892,8 +1576,41 @@ export class PlayerController {
               protectedHit = true;
             } else {
               shotConnected = true;
+              this.damageDealt += rep.damageApplied;
+              totalHitDmg += rep.damageApplied;
+              popupWorldPt = hits[0].point.clone();
               if (rep.headshot) headshotConnected = true;
-              if (rep.killed) anyKill = true;
+              if (rep.killed) killsThisShot++;
+
+              // Thunderbolt Chain Lightning arcs to nearest enemy within 7.5m
+              if (
+                this.activeWeapon === 'thunderbolt' &&
+                spec.chainLightningRange &&
+                spec.chainLightningDamage
+              ) {
+                const chainTarget = this.botManager.findNearestLivingEnemyBot(
+                  hits[0].point,
+                  spec.chainLightningRange,
+                  botId
+                );
+                if (chainTarget) {
+                  this.spawnLightningArc(hits[0].point, chainTarget.centerPos);
+                  const chainRep = this.botManager.applyChainLightningDamage(
+                    chainTarget.botId,
+                    spec.chainLightningDamage,
+                    this.position
+                  );
+                  if (chainRep) {
+                    this.damageDealt += chainRep.damageApplied;
+                    this.spawnDamagePopup(
+                      chainTarget.centerPos,
+                      chainRep.damageApplied,
+                      false
+                    );
+                    if (chainRep.killed) killsThisShot++;
+                  }
+                }
+              }
             }
           }
           this.spawnSparks(hits[0].point, spec.pellets > 1 ? 2 : 4);
@@ -927,6 +1644,13 @@ export class PlayerController {
     if (shotConnected) {
       this.shotsHit++;
       if (headshotConnected) this.headshots++;
+      if (popupWorldPt && totalHitDmg > 0) {
+        this.spawnDamagePopup(popupWorldPt, totalHitDmg, headshotConnected);
+      }
+      if (killsThisShot > 0) {
+        this.registerKill(killsThisShot);
+      }
+      const anyKill = killsThisShot > 0;
       this.hitMarker = anyKill
         ? 'kill'
         : headshotConnected
@@ -942,7 +1666,8 @@ export class PlayerController {
   }
 
   public update(dt: number, elapsed: number, allowInput: boolean): void {
-    // Combat indicator timers tick even while dead or paused
+    this.grenadeThrowCooldown = Math.max(0, this.grenadeThrowCooldown - dt);
+    this.meleeCooldown = Math.max(0, this.meleeCooldown - dt);
     if (this.damageFlash > 0) {
       this.damageFlash = Math.max(0, this.damageFlash - dt * 2.2);
     }
@@ -954,11 +1679,32 @@ export class PlayerController {
       this.pickupNoticeTimer -= dt;
       if (this.pickupNoticeTimer <= 0) this.pickupNotice = null;
     }
-    // 1. Update pooled sparks, flares, tracers, explosions & rockets
+    if (this.killStreakTimer > 0) {
+      this.killStreakTimer -= dt;
+      if (this.killStreakTimer <= 0) {
+        this.killStreak = 0;
+        this.killStreakLabel = null;
+      }
+    }
+    for (let i = this.damagePopups.length - 1; i >= 0; i--) {
+      this.damagePopups[i].ttl -= dt;
+      this.damagePopups[i].yPct -= dt * 7;
+      if (this.damagePopups[i].ttl <= 0) {
+        this.damagePopups.splice(i, 1);
+      }
+    }
+
+    // Update pooled combat VFX & thrown Frag Grenades
     for (const t of this.tracers) {
       if (t.life > 0) {
         t.life -= dt;
         if (t.life <= 0) t.line.visible = false;
+      }
+    }
+    for (const arc of this.lightningArcs) {
+      if (arc.life > 0) {
+        arc.life -= dt;
+        if (arc.life <= 0) arc.line.visible = false;
       }
     }
     for (const f of this.flares) {
@@ -1008,7 +1754,8 @@ export class PlayerController {
         this.triggerExplosion(
           impactPos,
           WEAPON_SPECS.rocket.splashRadius ?? 6.2,
-          WEAPON_SPECS.rocket.damage
+          WEAPON_SPECS.rocket.damage,
+          'HYDRA AT4'
         );
       } else {
         r.pos.add(_stepVec);
@@ -1017,7 +1764,52 @@ export class PlayerController {
       }
     }
 
-    // Handle Death & Respawn state before active movement/shooting
+    // Frag Grenade bounce physics & fuse detonation
+    for (let i = this.activeGrenades.length - 1; i >= 0; i--) {
+      const g = this.activeGrenades[i];
+      g.fuse -= dt;
+      g.vel.y -= 18.5 * dt;
+      g.pos.addScaledVector(g.vel, dt);
+      g.mesh.rotation.x += dt * 7;
+      g.mesh.rotation.z += dt * 5;
+
+      if (g.pos.y <= 0.12) {
+        g.pos.y = 0.12;
+        if (Math.abs(g.vel.y) > 1.2) {
+          this.audio.playGrenadeBounce();
+          g.vel.y = Math.abs(g.vel.y) * 0.42;
+        } else {
+          g.vel.y = 0;
+        }
+        g.vel.x *= 0.72;
+        g.vel.z *= 0.72;
+      }
+
+      for (const b of this.arena.collision.boxes) {
+        if (
+          g.pos.x + 0.14 > b.minX &&
+          g.pos.x - 0.14 < b.maxX &&
+          g.pos.y + 0.14 > b.minY &&
+          g.pos.y - 0.14 < b.maxY &&
+          g.pos.z + 0.14 > b.minZ &&
+          g.pos.z - 0.14 < b.maxZ
+        ) {
+          g.vel.x *= -0.45;
+          g.vel.z *= -0.45;
+          g.pos.addScaledVector(g.vel, dt * 2);
+          this.audio.playGrenadeBounce();
+          break;
+        }
+      }
+
+      g.mesh.position.copy(g.pos);
+      if (g.fuse <= 0) {
+        this.scene.remove(g.mesh);
+        this.activeGrenades.splice(i, 1);
+        this.triggerExplosion(g.pos, 6.8, 125, 'M67 FRAG');
+      }
+    }
+
     if (this.isDead) {
       this.respawnTimer = Math.max(0, this.respawnTimer - dt);
       this.camera.position.set(
@@ -1030,7 +1822,7 @@ export class PlayerController {
         this.camera.fov = this.baseFov;
         this.camera.updateProjectionMatrix();
       }
-      if (this.respawnTimer <= 0) {
+      if (this.allowRespawn && this.respawnTimer <= 0) {
         const threats = this.botManager
           ? this.botManager.getBotPositions().map((p) => ({ x: p.x, z: p.z }))
           : [];
@@ -1044,7 +1836,13 @@ export class PlayerController {
       this.spawnProtection = Math.max(0, this.spawnProtection - dt);
     }
 
-    // 2. Gather movement input
+    this.crouchFactor = THREE.MathUtils.damp(
+      this.crouchFactor,
+      this.crouching ? 1 : 0,
+      14,
+      dt
+    );
+
     let moveForward = 0;
     let moveRight = 0;
     if (allowInput) {
@@ -1058,6 +1856,7 @@ export class PlayerController {
 
     const wantsSprint =
       allowInput &&
+      !this.crouching &&
       (this.keys.has('ShiftLeft') ||
         this.keys.has('ShiftRight') ||
         Math.hypot(this.touchMoveX, this.touchMoveY) > 0.88) &&
@@ -1079,7 +1878,13 @@ export class PlayerController {
     _wishDir.addScaledVector(_right, moveRight);
     if (_wishDir.lengthSq() > 1) _wishDir.normalize();
 
-    const targetSpeed = this.sprinting ? SPRINT_SPEED : WALK_SPEED;
+    const activeMoveMult = this.getEffectiveSpec(this.activeWeapon).moveSpeedMult ?? 1.0;
+    const targetSpeed =
+      (this.crouching
+        ? CROUCH_SPEED
+        : this.sprinting
+          ? SPRINT_SPEED
+          : WALK_SPEED) * activeMoveMult;
     const accel = this.grounded ? 14.0 : 5.5;
     this.velocity.x = THREE.MathUtils.damp(
       this.velocity.x,
@@ -1099,6 +1904,9 @@ export class PlayerController {
     this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
 
     if (allowInput && this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
+      if (this.crouching && this.hasHeadroomForStand()) {
+        this.crouching = false;
+      }
       this.velocity.y = JUMP_VELOCITY;
       this.grounded = false;
       this.coyoteTimer = 0;
@@ -1106,7 +1914,6 @@ export class PlayerController {
       this.audio.playJump();
     }
 
-    // Jump Pad kinetic boost check
     this.jumpPadCooldown = Math.max(0, this.jumpPadCooldown - dt);
     if (this.jumpPadCooldown <= 0) {
       for (const pad of this.arena.collision.jumpPads) {
@@ -1128,9 +1935,15 @@ export class PlayerController {
     }
 
     this.velocity.y -= GRAVITY * dt;
-    this.position.x += this.velocity.x * dt;
-    this.position.z += this.velocity.z * dt;
-    this.resolveHorizontalCollisions();
+    const hMoveDist = Math.hypot(this.velocity.x * dt, this.velocity.z * dt);
+    const hSteps = Math.max(1, Math.min(8, Math.ceil(hMoveDist / 0.12)));
+    const hDx = (this.velocity.x * dt) / hSteps;
+    const hDz = (this.velocity.z * dt) / hSteps;
+    for (let hs = 0; hs < hSteps; hs++) {
+      this.position.x += hDx;
+      this.position.z += hDz;
+      this.resolveHorizontalCollisions();
+    }
 
     const prevGrounded = this.grounded;
     const totalDy = this.velocity.y * dt;
@@ -1167,7 +1980,6 @@ export class PlayerController {
       this.grounded = false;
     }
 
-    // Hard ground floor clamp + horizontal re-projection to guarantee zero map fall-throughs
     if (this.position.y < 0) {
       this.position.y = 0;
       if (this.velocity.y < 0) this.velocity.y = 0;
@@ -1175,7 +1987,6 @@ export class PlayerController {
     }
     this.resolveHorizontalCollisions();
 
-    // Safety void recovery in case of extreme edge displacement
     if (this.position.y < -8.0) {
       this.position.copy(this.spawnPoint);
       this.velocity.set(0, 0, 0);
@@ -1185,46 +1996,26 @@ export class PlayerController {
       this.pickupNoticeTimer = 2.0;
     }
 
-    // Medkit, Armor & Weapon Pickups check
+    // Loot Scanner ([F] prompt within 2.75m + seamless auto-collect within 1.5m)
+    let nearest: WeaponPickup | null = null;
+    let nearestDist = 2.75;
     for (const p of this.arena.pickups) {
-      if (p.cooldown > 0 || this.position.distanceTo(p.position) >= 1.75) {
-        continue;
+      if (p.cooldown > 0) continue;
+      const dist = this.position.distanceTo(p.position);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = p;
       }
-      if (p.kind === 'medkit') {
-        if (this.health < MAX_HEALTH) {
-          this.health = Math.min(MAX_HEALTH, this.health + 45);
-          p.cooldown = 12.0;
-          this.audio.playPickup();
-          this.pickupNotice = '+45 HEALTH RESTORED';
-          this.pickupNoticeTimer = 2.2;
-        }
-      } else if (p.kind === 'armor') {
-        if (this.armor < MAX_ARMOR) {
-          this.armor = Math.min(MAX_ARMOR, this.armor + 50);
-          p.cooldown = 14.0;
-          this.audio.playPickup();
-          this.pickupNotice = '+50 ARMOR EQUIPPED';
-          this.pickupNoticeTimer = 2.2;
-        }
-      } else if (p.kind === 'weapon' && p.weaponId) {
-        const spec = WEAPON_SPECS[p.weaponId];
-        if (!spec) continue;
-        this.magAmmo[p.weaponId] = spec.magSize;
-        this.reserveAmmo[p.weaponId] = spec.maxReserve;
-        p.cooldown = 10.0;
-        this.audio.playPickup();
-        this.pickupNotice = `${spec.name} RESUPPLIED`;
-        this.pickupNoticeTimer = 2.6;
-        if (this.activeWeapon !== p.weaponId) {
-          this.switchWeapon(p.weaponId);
-        }
+      if (dist < 1.55) {
+        this.collectPickup(p, false);
       }
     }
+    this.nearbyLoot = nearest;
+    this.lootPrompt = nearest ? `[F] ${nearest.label}` : null;
 
-    // Footsteps
     const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
     if (this.grounded && horizSpeed > 1.8) {
-      this.stepTimer -= dt * (this.sprinting ? 1.45 : 1.0);
+      this.stepTimer -= dt * (this.sprinting ? 1.45 : this.crouching ? 0.72 : 1.0);
       if (this.stepTimer <= 0) {
         this.audio.playFootstep(this.onMetalSurface);
         this.stepTimer = 0.42;
@@ -1233,13 +2024,11 @@ export class PlayerController {
       this.stepTimer = 0.12;
     }
 
-    // Weapon switching timer
     if (this.switchTimer > 0) {
       this.switchTimer = Math.max(0, this.switchTimer - dt);
     }
 
-    // Reload timer
-    const spec = WEAPON_SPECS[this.activeWeapon];
+    const spec = this.getEffectiveSpec(this.activeWeapon);
     if (this.reloading) {
       this.reloadTimer += dt;
       const p = this.reloadTimer / spec.reloadDuration;
@@ -1259,7 +2048,7 @@ export class PlayerController {
         const loaded = Math.min(needed, this.reserveAmmo[this.activeWeapon]);
         this.magAmmo[this.activeWeapon] += loaded;
         this.reserveAmmo[this.activeWeapon] -= loaded;
-        if (this.reserveAmmo[this.activeWeapon] === 0) {
+        if (this.reserveAmmo[this.activeWeapon] === 0 && spec.maxReserve > 0) {
           this.reserveAmmo[this.activeWeapon] = spec.maxReserve;
         }
         this.reloading = false;
@@ -1267,20 +2056,18 @@ export class PlayerController {
       }
     }
 
-    // Sync camera pose before firing so flick shots have zero 1-frame latency
+    const eyeH = this.getCurrentEyeHeight();
     this.camera.position.set(
       this.position.x,
-      this.position.y + EYE_HEIGHT,
+      this.position.y + eyeH,
       this.position.z
     );
     this.camera.rotation.set(this.pitch + this.recoilPitch, this.yaw, 0);
 
-    // Fire handling (supports AUTO, BURST, SEMI/PUMP/BOLT/ROCKET)
     this.fireCooldown = Math.max(0, this.fireCooldown - dt);
     this.muzzleFlashTimer = Math.max(0, this.muzzleFlashTimer - dt);
 
-    const canFire =
-      allowInput && !this.reloading && this.switchTimer <= 0;
+    const canFire = allowInput && !this.reloading && this.switchTimer <= 0;
     const held = this.mouseFireHeld || this.touchFireHeld;
     const justPressed = this.mouseFireJustPressed || this.touchFireJustPressed;
     this.mouseFireJustPressed = false;
@@ -1294,8 +2081,7 @@ export class PlayerController {
         this.burstTimer = spec.burstInterval ?? 0.06;
       }
     } else if (canFire && this.fireCooldown <= 0) {
-      const wantShot =
-        spec.fireMode === 'AUTO' ? held : justPressed;
+      const wantShot = spec.fireMode === 'AUTO' ? held : justPressed;
       if (wantShot) {
         if (spec.fireMode === 'BURST') {
           this.fireSingleRound();
@@ -1317,12 +2103,15 @@ export class PlayerController {
     const shakeY = (Math.random() - 0.5) * this.cameraShake;
     this.camera.position.set(
       this.position.x + shakeX,
-      this.position.y + EYE_HEIGHT + shakeY,
+      this.position.y + eyeH + shakeY,
       this.position.z
     );
     this.camera.rotation.set(this.pitch + this.recoilPitch, this.yaw, 0);
 
-    const adsHeld = allowInput && (this.mouseAdsHeld || this.touchAdsHeld);
+    const adsHeld =
+      allowInput &&
+      spec.fireMode !== 'MELEE' &&
+      (this.mouseAdsHeld || this.touchAdsHeld);
     this.weapon.update({
       dt,
       elapsed,
@@ -1331,6 +2120,7 @@ export class PlayerController {
       maxSpeed: SPRINT_SPEED,
       grounded: this.grounded,
       sprinting: this.sprinting,
+      crouching: this.crouching,
       adsHeld,
       lookDeltaX: this.pendingLookX,
       lookDeltaY: this.pendingLookY,
@@ -1363,15 +2153,25 @@ export class PlayerController {
     | 'pointerLocked'
     | 'isTouchDevice'
     | 'playerKills'
+    | 'alphaScore'
+    | 'bravoScore'
     | 'topBotKills'
     | 'matchTimeRemaining'
     | 'matchKillLimit'
+    | 'matchCountdown'
+    | 'matchStartBannerTimer'
+    | 'gameMode'
     | 'killFeed'
     | 'scoreboard'
     | 'scoreboardOpen'
     | 'botDifficulty'
+    | 'safeZone'
+    | 'outsideSafeZone'
+    | 'survivorsRemaining'
+    | 'multiplayerRoomCode'
+    | 'multiplayerOnlineCount'
   > {
-    const spec = WEAPON_SPECS[this.activeWeapon];
+    const spec = this.getEffectiveSpec(this.activeWeapon);
     const speed = Math.hypot(this.velocity.x, this.velocity.z);
     const ads = this.weapon.getAdsFactor();
     const spread =
@@ -1379,10 +2179,10 @@ export class PlayerController {
         speed * 1.4 +
         this.recoilKick * 18 +
         (this.grounded ? 0 : 10)) *
-      (1 - ads * 0.85);
+      (1 - ads * 0.85) *
+      (this.crouching ? 0.72 : 1.0);
 
-    const headingDeg =
-      (((-this.yaw * 180) / Math.PI) % 360 + 360) % 360;
+    const headingDeg = (((-this.yaw * 180) / Math.PI) % 360 + 360) % 360;
     const dxAir = 160 - this.position.x;
     const dzAir = 0 - this.position.z;
     const airportDistance = Math.round(Math.hypot(dxAir, dzAir));
@@ -1398,19 +2198,24 @@ export class PlayerController {
       magSize: spec.magSize,
       reserveAmmo: this.reserveAmmo[this.activeWeapon],
       reloading: this.reloading,
-      reloadProgress: this.reloading
-        ? this.reloadTimer / spec.reloadDuration
-        : 0,
+      reloadProgress: this.reloading ? this.reloadTimer / spec.reloadDuration : 0,
       adsFactor: ads,
       sprinting: this.sprinting,
+      crouching: this.crouching,
       grounded: this.grounded,
       speed,
       stamina: this.stamina,
       health: Math.round(this.health),
       maxHealth: MAX_HEALTH,
       armor: Math.round(this.armor),
-      maxArmor: MAX_ARMOR,
+      maxArmor: this.currentMaxArmor,
       shield: Math.round(this.armor),
+      backpackLevel: this.backpackLevel,
+      medkits: this.medkits,
+      maxMedkits: this.getMaxMedkits(),
+      grenades: this.grenades,
+      maxGrenades: this.getMaxGrenades(),
+      lootPrompt: this.lootPrompt,
       crosshairSpread: spread,
       zoneName: this.arena.getZoneName(
         this.position.x,
@@ -1420,22 +2225,31 @@ export class PlayerController {
       pickupNotice: this.pickupNotice,
       slotAmmos: WEAPON_ORDER.map((id) => this.magAmmo[id]),
       isDead: this.isDead,
+      isEliminated: this.isEliminated,
       respawnTimer: this.respawnTimer,
       spawnProtection: this.spawnProtection,
       damageFlash: this.damageFlash,
       damageDirDeg: this.damageDirDeg,
       hitMarker: this.hitMarker,
       playerDeaths: this.deaths,
+      killStreak: this.killStreak,
+      killStreakLabel: this.killStreakLabel,
+      damagePopups: this.damagePopups.map((d) => ({ ...d })),
       headingDeg,
       airportBearingDeg,
       airportDistance,
+      playerX: this.position.x,
+      playerZ: this.position.z,
+      radarBlips: [],
     };
   }
 
   public dispose(): void {
+    for (const g of this.activeGrenades) this.scene.remove(g.mesh);
     for (const r of this.rockets) this.scene.remove(r.mesh);
     for (const e of this.explosions) this.scene.remove(e.mesh);
     for (const t of this.tracers) this.scene.remove(t.line);
+    for (const arc of this.lightningArcs) this.scene.remove(arc.line);
     for (const f of this.flares) this.scene.remove(f.mesh);
     for (const m of this.impactMarks) this.scene.remove(m);
     for (const s of this.sparks) this.scene.remove(s.mesh);

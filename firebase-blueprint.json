@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Cloud-synced Project Titan player progression, callsign, Titan Credits, unlocked weapon skins, and loadout configuration.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callsign": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "xp": {
+          "type": "number"
+        },
+        "level": {
+          "type": "number"
+        },
+        "credits": {
+          "type": "number"
+        },
+        "matchesPlayed": {
+          "type": "number"
+        },
+        "wins": {
+          "type": "number"
+        },
+        "totalKills": {
+          "type": "number"
+        },
+        "totalDeaths": {
+          "type": "number"
+        },
+        "totalHeadshots": {
+          "type": "number"
+        },
+        "bestKillStreak": {
+          "type": "number"
+        },
+        "unlockedSkins": {
+          "type": "array"
+        },
+        "loadout": {
+          "type": "object"
+        },
+        "recentMatches": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "callsign",
+        "xp",
+        "level",
+        "credits",
+        "matchesPlayed",
+        "wins",
+        "totalKills",
+        "totalDeaths",
+        "totalHeadshots",
+        "bestKillStreak",
+        "unlockedSkins",
+        "loadout",
+        "recentMatches",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public Top-20 combat leaderboard entry containing strictly non-PII combat stats.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callsign": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "level": {
+          "type": "number"
+        },
+        "wins": {
+          "type": "number"
+        },
+        "totalKills": {
+          "type": "number"
+        },
+        "totalDeaths": {
+          "type": "number"
+        },
+        "totalHeadshots": {
+          "type": "number"
+        },
+        "bestKillStreak": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "callsign",
+        "level",
+        "wins",
+        "totalKills",
+        "totalDeaths",
+        "totalHeadshots",
+        "bestKillStreak",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private owner-only operator profile, progression, credits, unlocked skins, and Gmail metadata."
+    },
+    "/leaderboard/{userId}": {
+      "schema": {
+        "$ref": "#/entities/LeaderboardEntry"
+      },
+      "description": "Public non-PII combat ranking entries capped to top-20 queries."
+    }
+  }
+}

@@ -327,7 +327,7 @@ export class PBRMaterialLibrary {
       })
     );
 
-    const corrSet = this.buildCorrugatedMaps(this.texSize, '#46505c', '#727e8c', 4, 2, 707);
+    const corrSet = this.buildCorrugatedMaps(this.texSize, '#9da6b0', '#c2cbd4', 4, 2, 707);
     this.corrugatedSteel = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: corrSet.map,
@@ -341,7 +341,7 @@ export class PBRMaterialLibrary {
       })
     );
 
-    const cRedSet = this.buildCorrugatedMaps(this.texSize, '#8c3228', '#5e221b', 3, 1, 711);
+    const cRedSet = this.buildCorrugatedMaps(this.texSize, '#dc3535', '#9e2323', 3, 1, 711);
     this.containerRed = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cRedSet.map,
@@ -351,11 +351,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cRedSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.62,
+        envMapIntensity: 0.65,
       })
     );
 
-    const cBlueSet = this.buildCorrugatedMaps(this.texSize, '#245484', '#173654', 3, 1, 712);
+    const cBlueSet = this.buildCorrugatedMaps(this.texSize, '#38bdf8', '#1d7db8', 3, 1, 712);
     this.containerBlue = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cBlueSet.map,
@@ -365,11 +365,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cBlueSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.66,
+        envMapIntensity: 0.68,
       })
     );
 
-    const cOrangeSet = this.buildCorrugatedMaps(this.texSize, '#b85422', '#743214', 3, 1, 713);
+    const cOrangeSet = this.buildCorrugatedMaps(this.texSize, '#f97316', '#c25010', 3, 1, 713);
     this.containerOrange = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cOrangeSet.map,
@@ -379,11 +379,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cOrangeSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.62,
+        envMapIntensity: 0.65,
       })
     );
 
-    const cOliveSet = this.buildCorrugatedMaps(this.texSize, '#465d40', '#2c3d28', 3, 1, 714);
+    const cOliveSet = this.buildCorrugatedMaps(this.texSize, '#658c4a', '#466434', 3, 1, 714);
     this.containerOlive = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cOliveSet.map,
@@ -393,11 +393,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cOliveSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.58,
+        envMapIntensity: 0.6,
       })
     );
 
-    const cTanSet = this.buildCorrugatedMaps(this.texSize, '#a68e68', '#6e5c40', 3, 1, 715);
+    const cTanSet = this.buildCorrugatedMaps(this.texSize, '#eab308', '#b58410', 3, 1, 715);
     this.containerTan = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cTanSet.map,
@@ -407,11 +407,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cTanSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.54,
+        envMapIntensity: 0.58,
       })
     );
 
-    const cBrownSet = this.buildCorrugatedMaps(this.texSize, '#6f4c34', '#462e1e', 3, 1, 716);
+    const cBrownSet = this.buildCorrugatedMaps(this.texSize, '#c99766', '#946a42', 3, 1, 716);
     this.containerBrown = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cBrownSet.map,
@@ -421,11 +421,11 @@ export class PBRMaterialLibrary {
         metalnessMap: cBrownSet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.56,
+        envMapIntensity: 0.58,
       })
     );
 
-    const cGreySet = this.buildCorrugatedMaps(this.texSize, '#646e78', '#404850', 3, 1, 717);
+    const cGreySet = this.buildCorrugatedMaps(this.texSize, '#b6bec8', '#8c96a2', 3, 1, 717);
     this.containerGrey = this.registerMat(
       new THREE.MeshStandardMaterial({
         map: cGreySet.map,
@@ -435,7 +435,7 @@ export class PBRMaterialLibrary {
         metalnessMap: cGreySet.metalnessMap,
         roughness: 1.0,
         metalness: 1.0,
-        envMapIntensity: 0.6,
+        envMapIntensity: 0.64,
       })
     );
 
@@ -1010,8 +1010,8 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(4242);
 
-    // Rich olive-green & dry earth military field base
-    a.fillStyle = '#485b35';
+    // Sun-lit light sand & warm meadow battlefield terrain
+    a.fillStyle = '#7b8f54';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#7e7e7e';
     h.fillRect(0, 0, s, s);
@@ -1020,30 +1020,30 @@ export class PBRMaterialLibrary {
     m.fillStyle = '#080808';
     m.fillRect(0, 0, s, s);
 
-    // Organic soil & dry grass mottling patches
+    // Light sand & dry grass mottling patches
     for (let i = 0; i < 60; i++) {
       const x = rng() * s;
       const y = rng() * s;
       const rad = s * (0.04 + rng() * 0.1);
-      const isEarth = rng() > 0.56;
+      const isEarth = rng() > 0.5;
       a.fillStyle = isEarth
-        ? 'rgba(92,76,54,0.34)'
-        : 'rgba(64,92,45,0.32)';
+        ? 'rgba(182,162,126,0.42)'
+        : 'rgba(116,144,78,0.34)';
       a.beginPath();
       a.arc(x, y, rad, 0, Math.PI * 2);
       a.fill();
     }
 
-    // Crisp grass tufts & pebble detail
+    // Crisp grass tufts & light pebble detail
     for (let i = 0; i < s * 14; i++) {
       const x = rng() * s;
       const y = rng() * s;
       const w = 1 + rng() * 2.2;
       const len = 2 + rng() * 4.5;
       const shade = rng();
-      if (shade < 0.35) a.fillStyle = 'rgba(42,58,28,0.45)';
-      else if (shade < 0.7) a.fillStyle = 'rgba(94,114,58,0.38)';
-      else a.fillStyle = 'rgba(110,92,64,0.34)';
+      if (shade < 0.35) a.fillStyle = 'rgba(96,120,66,0.38)';
+      else if (shade < 0.7) a.fillStyle = 'rgba(154,174,108,0.36)';
+      else a.fillStyle = 'rgba(202,184,148,0.36)';
       a.fillRect(x, y, w, len);
 
       const hv = Math.floor(105 + rng() * 68);
@@ -1069,7 +1069,7 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(8844);
 
-    a.fillStyle = '#2b3038';
+    a.fillStyle = '#7e8690';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#828282';
     h.fillRect(0, 0, s, s);
@@ -1078,13 +1078,13 @@ export class PBRMaterialLibrary {
     m.fillStyle = '#121212';
     m.fillRect(0, 0, s, s);
 
-    // Asphalt aggregate grain
+    // Light grey asphalt aggregate grain
     for (let i = 0; i < s * 16; i++) {
       const x = rng() * s;
       const y = rng() * s;
       const sz = 1 + rng() * 2.0;
-      const v = Math.floor(34 + rng() * 30);
-      a.fillStyle = `rgba(${v},${v + 2},${v + 5},0.32)`;
+      const v = Math.floor(108 + rng() * 38);
+      a.fillStyle = `rgba(${v},${v + 2},${v + 4},0.32)`;
       a.fillRect(x, y, sz, sz);
       const hv = Math.floor(108 + rng() * 48);
       h.fillStyle = `rgba(${hv},${hv},${hv},0.3)`;
@@ -1339,7 +1339,7 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(floorSeams ? 1041 : 911);
 
-    a.fillStyle = floorSeams ? '#626a74' : '#69727d';
+    a.fillStyle = floorSeams ? '#b2b6bc' : '#bfc4ca';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#808080';
     h.fillRect(0, 0, s, s);
@@ -1349,7 +1349,7 @@ export class PBRMaterialLibrary {
     m.fillRect(0, 0, s, s);
 
     for (let y = 0; y < s; y += Math.max(8, Math.floor(s / 8))) {
-      a.fillStyle = 'rgba(20,24,30,0.14)';
+      a.fillStyle = 'rgba(70,76,82,0.12)';
       a.fillRect(0, y, s, 2);
     }
 
@@ -1357,8 +1357,8 @@ export class PBRMaterialLibrary {
       const x = rng() * s;
       const y = rng() * s;
       const rad = 0.8 + rng() * 2.5;
-      const v = Math.floor(82 + rng() * 38);
-      a.fillStyle = `rgba(${v},${v + 4},${v + 9},0.22)`;
+      const v = Math.floor(156 + rng() * 38);
+      a.fillStyle = `rgba(${v},${v + 2},${v + 4},0.24)`;
       a.fillRect(x, y, rad, rad);
 
       const hv = Math.floor(108 + rng() * 40);
@@ -1372,7 +1372,7 @@ export class PBRMaterialLibrary {
 
     const step = s / 2;
     const seamW = Math.max(2, s * 0.01);
-    a.fillStyle = 'rgba(22,25,30,0.65)';
+    a.fillStyle = 'rgba(110,116,122,0.45)';
     h.fillStyle = '#2d2d2d';
     r.fillStyle = '#ececec';
     for (let i = 0; i < 2; i++) {
@@ -1462,7 +1462,7 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(2025);
 
-    a.fillStyle = '#68707a';
+    a.fillStyle = '#c8ccd2';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#888888';
     h.fillRect(0, 0, s, s);
@@ -1477,8 +1477,8 @@ export class PBRMaterialLibrary {
 
     for (let y = 0; y < tiles; y++) {
       for (let x = 0; x < tiles; x++) {
-        const shade = Math.floor(96 + rng() * 18);
-        a.fillStyle = `rgb(${shade},${shade + 4},${shade + 9})`;
+        const shade = Math.floor(188 + rng() * 20);
+        a.fillStyle = `rgb(${shade},${shade + 2},${shade + 2})`;
         a.fillRect(x * step + grout, y * step + grout, step - grout * 2, step - grout * 2);
 
         const rv = Math.floor(185 + rng() * 42);
@@ -1487,7 +1487,7 @@ export class PBRMaterialLibrary {
       }
     }
 
-    a.fillStyle = '#363d46';
+    a.fillStyle = '#9aa1aa';
     h.fillStyle = '#252525';
     for (let i = 0; i < tiles; i++) {
       const p = i * step;
@@ -1507,21 +1507,21 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(404);
 
-    a.fillStyle = '#363e48';
+    a.fillStyle = '#a4abb4';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#808080';
     h.fillRect(0, 0, s, s);
     r.fillStyle = '#c4c4c4';
     r.fillRect(0, 0, s, s);
-    m.fillStyle = '#323232';
+    m.fillStyle = '#242424';
     m.fillRect(0, 0, s, s);
 
     for (let i = 0; i < s * 10; i++) {
       const x = rng() * s;
       const y = rng() * s;
       const sz = 1 + rng() * 2.2;
-      const c = Math.floor(46 + rng() * 24);
-      a.fillStyle = `rgb(${c},${c + 4},${c + 9})`;
+      const c = Math.floor(148 + rng() * 28);
+      a.fillStyle = `rgb(${c},${c + 2},${c + 2})`;
       a.fillRect(x, y, sz, sz);
       const hv = Math.floor(104 + rng() * 52);
       h.fillStyle = `rgb(${hv},${hv},${hv})`;
@@ -1529,7 +1529,7 @@ export class PBRMaterialLibrary {
     }
 
     const jw = Math.max(2, s * 0.01);
-    a.fillStyle = '#1f252c';
+    a.fillStyle = '#828992';
     a.fillRect(0, s * 0.5, s, jw);
     a.fillRect(s * 0.5, 0, jw, s);
     h.fillStyle = '#2a2a2a';
@@ -1549,7 +1549,7 @@ export class PBRMaterialLibrary {
     const [rC, r] = makeCanvas(s);
     const [mC, m] = makeCanvas(s);
 
-    a.fillStyle = '#404954';
+    a.fillStyle = '#8d96a0';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#555555';
     h.fillRect(0, 0, s, s);
@@ -1567,7 +1567,7 @@ export class PBRMaterialLibrary {
         const rot = (row + col) % 2 === 0 ? Math.PI / 4 : -Math.PI / 4;
 
         for (const [ctx, color] of [
-          [a, '#6f7c8c'],
+          [a, '#b8c2cc'],
           [h, '#eaeaea'],
           [r, '#505050'],
           [m, '#f2f2f2'],
@@ -2207,7 +2207,7 @@ export class PBRMaterialLibrary {
     const [mC, m] = makeCanvas(s);
     const rng = createRng(2709);
 
-    a.fillStyle = '#252a31';
+    a.fillStyle = '#707780';
     a.fillRect(0, 0, s, s);
     h.fillStyle = '#808080';
     h.fillRect(0, 0, s, s);
@@ -2220,23 +2220,23 @@ export class PBRMaterialLibrary {
       const x = rng() * s;
       const y = rng() * s;
       const sz = 1 + rng() * 2;
-      const v = Math.floor(30 + rng() * 24);
-      a.fillStyle = `rgba(${v},${v + 2},${v + 5},0.35)`;
+      const v = Math.floor(96 + rng() * 28);
+      a.fillStyle = `rgba(${v},${v + 2},${v + 4},0.35)`;
       a.fillRect(x, y, sz, sz);
       const hv = Math.floor(108 + rng() * 42);
       h.fillStyle = `rgba(${hv},${hv},${hv},0.28)`;
       h.fillRect(x, y, sz, sz);
     }
 
-    // Tire skid dark streaks near center
+    // Light tire marks near center
     for (let i = 0; i < 16; i++) {
       const sx = s * (0.34 + rng() * 0.32);
-      a.fillStyle = 'rgba(12,14,17,0.28)';
+      a.fillStyle = 'rgba(42,46,52,0.24)';
       a.fillRect(sx, rng() * s * 0.5, 2 + rng() * 3, s * (0.25 + rng() * 0.35));
     }
 
     // Crisp concrete expansion grid joints
-    a.fillStyle = 'rgba(14,17,22,0.5)';
+    a.fillStyle = 'rgba(72,78,84,0.42)';
     h.fillStyle = '#383838';
     a.fillRect(0, s * 0.5, s, Math.max(2, s * 0.008));
     h.fillRect(0, s * 0.5, s, Math.max(2, s * 0.008));

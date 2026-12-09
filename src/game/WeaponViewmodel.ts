@@ -1,6 +1,16 @@
 import * as THREE from 'three';
 import type { PBRMaterialLibrary } from '../engine/PBRMaterialLibrary';
-import type { WeaponId } from '../types/game';
+import type {
+  JacketStyle,
+  WeaponAttachmentLoadout,
+  WeaponId,
+  WeaponSkinId,
+} from '../types/game';
+import {
+  DEFAULT_ATTACHMENTS,
+  JACKET_OPTIONS,
+  WEAPON_SKINS,
+} from './CharacterDefinitions';
 import { WEAPON_SPECS } from './WeaponDefinitions';
 
 export interface WeaponUpdateParams {
@@ -11,6 +21,7 @@ export interface WeaponUpdateParams {
   maxSpeed: number;
   grounded: boolean;
   sprinting: boolean;
+  crouching?: boolean;
   adsHeld: boolean;
   lookDeltaX: number;
   lookDeltaY: number;
@@ -29,12 +40,18 @@ interface WeaponRig {
   movingPartBaseZ?: number;
   magazine?: THREE.Object3D;
   magBaseY?: number;
+  spinRotor?: THREE.Object3D;
+  dualLeftGun?: THREE.Group;
+  dualRightGun?: THREE.Group;
   hipPos: THREE.Vector3;
   adsPos: THREE.Vector3;
   muzzlePos: THREE.Vector3;
-  reloadStyle: 'mag' | 'pump' | 'rocket' | 'pistol' | 'sniper';
+  dualMuzzleLeftPos?: THREE.Vector3;
+  reloadStyle: 'mag' | 'pump' | 'rocket' | 'pistol' | 'sniper' | 'melee';
   twoHandPistol?: boolean;
+  dualWield?: boolean;
   shoulderMount?: boolean;
+  isMelee?: boolean;
 }
 
 function buildTaperedLimb(
@@ -135,6 +152,18 @@ export class WeaponViewmodel {
 
   private readonly disposables: { dispose: () => void }[] = [];
 
+  private readonly sleeveMat: THREE.MeshStandardMaterial;
+  private readonly skinBodyMat: THREE.MeshStandardMaterial;
+  private readonly skinAccentMat: THREE.MeshStandardMaterial;
+  private readonly neonGlowMat: THREE.MeshStandardMaterial;
+  private readonly whiteChassisMat: THREE.MeshStandardMaterial;
+  private readonly attachGroup = new THREE.Group();
+  private readonly attachForegrip: THREE.Group;
+  private readonly attachHolo: THREE.Group;
+  private readonly attachScope2x: THREE.Group;
+  private readonly attachTacStock: THREE.Mesh;
+  private meleeSwingTimer = 0;
+
   private activeWeapon: WeaponId = 'ar';
   private adsFactor = 0;
   private swayX = 0;
@@ -142,6 +171,12 @@ export class WeaponViewmodel {
   private bobPhase = 0;
   private sprintBlend = 0;
   private slideTravel = 0;
+  private dualLeftKick = 0;
+  private dualRightKick = 0;
+  private dualToggle = false;
+  private prevMuzzleFlash = 0;
+  private rotorAngle = 0;
+  private rotorSpeed = 0;
   private landDip = 0;
   private wasGrounded = true;
 
@@ -154,6 +189,44 @@ export class WeaponViewmodel {
       this.disposables.push(m);
       return m;
     };
+
+    this.sleeveMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x4b573d,
+        roughness: 0.72,
+        metalness: 0.12,
+      })
+    );
+    this.skinBodyMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xd8e2ee,
+        roughness: 0.3,
+        metalness: 0.65,
+      })
+    );
+    this.skinAccentMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x1f2733,
+        roughness: 0.45,
+        metalness: 0.52,
+      })
+    );
+    this.neonGlowMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x2b8cff,
+        emissive: 0x2b8cff,
+        emissiveIntensity: 1.45,
+        roughness: 0.18,
+        metalness: 0.25,
+      })
+    );
+    this.whiteChassisMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xe6edf5,
+        roughness: 0.28,
+        metalness: 0.35,
+      })
+    );
 
     const reticleRed = trackMat(
       new THREE.MeshBasicMaterial({
@@ -596,6 +669,22 @@ export class WeaponViewmodel {
       mag.add(magPad);
       g.add(mag);
 
+      // Futuristic Blue Neon Energy Strips + White Upper Shroud (PHANTOM AR)
+      for (const sx of [-0.022, 0.022]) {
+        const neonRail = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.004, 0.008, 0.34)),
+          this.neonGlowMat
+        );
+        neonRail.position.set(sx, 0.032, -0.14);
+        g.add(neonRail);
+      }
+      const upperShroud = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.041, 0.018, 0.28)),
+        this.whiteChassisMat
+      );
+      upperShroud.position.set(0, 0.038, -0.08);
+      g.add(upperShroud);
+
       return {
         group: g,
         movingPart: bolt,
@@ -729,6 +818,16 @@ export class WeaponViewmodel {
         mats.parkerizedSteel
       );
       g.add(optic);
+
+      // Violet/Purple Neon Strips (SHADOW SMG)
+      for (const sx of [-0.021, 0.021]) {
+        const smgNeon = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.004, 0.008, 0.24)),
+          this.neonGlowMat
+        );
+        smgNeon.position.set(sx, 0.024, -0.08);
+        g.add(smgNeon);
+      }
 
       return {
         group: g,
@@ -896,6 +995,16 @@ export class WeaponViewmodel {
       grip.position.set(0, -0.02, 0.075);
       g.add(grip);
       g.add(makeTriggerGuard(-0.024, 0.032));
+
+      // Orange Neon Heat-Coil Strips (THUNDER SHOTGUN)
+      for (const sx of [-0.025, 0.025]) {
+        const sgNeon = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.005, 0.009, 0.36)),
+          this.neonGlowMat
+        );
+        sgNeon.position.set(sx, 0.024, -0.18);
+        g.add(sgNeon);
+      }
 
       return {
         group: g,
@@ -1069,6 +1178,22 @@ export class WeaponViewmodel {
       g.add(grip);
       g.add(makeTriggerGuard(-0.028, 0.032));
 
+      // White/Silver Shroud + Purple Neon Core (VIPER SNIPER)
+      const snpShroud = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.046, 0.022, 0.34)),
+        this.whiteChassisMat
+      );
+      snpShroud.position.set(0, 0.026, -0.12);
+      g.add(snpShroud);
+      for (const sx of [-0.025, 0.025]) {
+        const snpNeon = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.004, 0.008, 0.42)),
+          this.neonGlowMat
+        );
+        snpNeon.position.set(sx, 0.02, -0.16);
+        g.add(snpNeon);
+      }
+
       return {
         group: g,
         movingPart: boltHandle,
@@ -1192,20 +1317,18 @@ export class WeaponViewmodel {
     };
 
     // =========================================================
-    // 6. TACTICAL 9MM / .45 SIDEARM (PISTOL)
+    // 5. TWIN VIPERS — DUAL WIELD ACID-GREEN PISTOLS (PISTOL)
     // =========================================================
-    const buildPistol = (): WeaponRig => {
-      const g = new THREE.Group();
-
+    const buildSingleViper = (): THREE.Group => {
+      const vg = new THREE.Group();
       const frameShape = new THREE.Shape();
       frameShape.moveTo(-0.045, -0.018);
       frameShape.lineTo(0.135, -0.018);
       frameShape.lineTo(0.14, 0.008);
       frameShape.lineTo(-0.04, 0.008);
       frameShape.closePath();
-      g.add(new THREE.Mesh(trackGeo(buildSideProfileGeo(frameShape, 0.027)), mats.polymerBlack));
+      vg.add(new THREE.Mesh(trackGeo(buildSideProfileGeo(frameShape, 0.027)), mats.polymerBlack));
 
-      // Machined Serrated Upper Slide
       const slideShape = new THREE.Shape();
       slideShape.moveTo(-0.014, 0);
       slideShape.lineTo(0.014, 0);
@@ -1224,104 +1347,61 @@ export class WeaponViewmodel {
         })
       );
       slideGeo.translate(0, 0.006, -0.15);
-      const slide = new THREE.Mesh(slideGeo, mats.stainlessSteel);
-      g.add(slide);
+      vg.add(new THREE.Mesh(slideGeo, mats.brushedGunmetal));
 
-      // Rear Slide Cocking Serrations & Compensator Tip
-      for (let si = 0; si < 5; si++) {
-        const groove = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(0.03, 0.015, 0.003)),
-          mats.darkAnodized
+      for (const nx of [-0.0155, 0.0155]) {
+        const strip = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.003, 0.006, 0.14)),
+          this.neonGlowMat
         );
-        groove.position.set(0, 0.018, 0.008 + si * 0.007);
-        slide.add(groove);
+        strip.position.set(nx, 0.022, -0.06);
+        vg.add(strip);
       }
-      const comp = new THREE.Mesh(
+
+      const muzzleTip = new THREE.Mesh(
         trackGeo(new THREE.BoxGeometry(0.026, 0.024, 0.024)),
         mats.darkAnodized
       );
-      comp.position.set(0, 0.018, -0.164);
-      g.add(comp);
-
-      // Ejection port cutout accent + chambered barrel
-      const chamber = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.029, 0.008, 0.034)),
-        mats.darkAnodized
-      );
-      chamber.position.set(0, 0.027, -0.055);
-      slide.add(chamber);
-
-      // 3-Dot Tritium Iron Sights
-      for (const ix of [-0.006, 0.006]) {
-        const rearBlade = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(0.0045, 0.007, 0.007)),
-          mats.darkAnodized
-        );
-        rearBlade.position.set(ix, 0.036, 0.04);
-        slide.add(rearBlade);
-
-        const rearDot = new THREE.Mesh(
-          trackGeo(new THREE.CircleGeometry(0.0013, 8)),
-          reticleGreen
-        );
-        rearDot.position.set(ix, 0.0365, 0.044);
-        rearDot.renderOrder = 11;
-        slide.add(rearDot);
-      }
-
-      const frontBlade = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.004, 0.008, 0.01)),
-        mats.darkAnodized
-      );
-      frontBlade.position.set(0, 0.036, -0.142);
-      slide.add(frontBlade);
+      muzzleTip.position.set(0, 0.018, -0.164);
+      vg.add(muzzleTip);
 
       const frontDot = new THREE.Mesh(
-        trackGeo(new THREE.CircleGeometry(0.0015, 8)),
-        reticleRed
+        trackGeo(new THREE.CircleGeometry(0.002, 8)),
+        this.neonGlowMat
       );
       frontDot.position.set(0, 0.0365, -0.136);
-      frontDot.renderOrder = 11;
-      slide.add(frontDot);
+      vg.add(frontDot);
 
-      // Rail-mounted Tactical Weapon Light
-      const tacLight = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.022, 0.02, 0.068)),
-        mats.darkAnodized
-      );
-      tacLight.position.set(0, -0.024, -0.1);
-      g.add(tacLight);
-
-      const grip = makeGrip(0.095);
+      const grip = makeGrip(0.092);
       grip.position.set(0, -0.018, 0.016);
-      g.add(grip);
-      g.add(makeTriggerGuard(-0.02, -0.022));
+      vg.add(grip);
+      vg.add(makeTriggerGuard(-0.02, -0.022));
+      return vg;
+    };
 
-      const mag = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.02, 0.085, 0.03)),
-        mats.darkAnodized
-      );
-      mag.position.set(0, -0.065, 0.023);
-      mag.rotation.x = -0.25;
-      const pMagPad = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.024, 0.012, 0.036)),
-        mats.polymerBlack
-      );
-      pMagPad.position.set(0, -0.044, 0);
-      mag.add(pMagPad);
-      g.add(mag);
+    const buildPistol = (): WeaponRig => {
+      const g = new THREE.Group();
+
+      const rightPistol = buildSingleViper();
+      rightPistol.position.set(0.145, -0.01, -0.02);
+      rightPistol.rotation.set(0.02, 0.06, -0.05);
+      g.add(rightPistol);
+
+      const leftPistol = buildSingleViper();
+      leftPistol.position.set(-0.285, -0.01, -0.02);
+      leftPistol.rotation.set(0.02, -0.06, 0.05);
+      g.add(leftPistol);
 
       return {
         group: g,
-        movingPart: slide,
-        movingPartBaseZ: 0,
-        magazine: mag,
-        magBaseY: -0.065,
-        hipPos: new THREE.Vector3(0.16, -0.155, -0.44),
-        adsPos: new THREE.Vector3(0, -0.0365, -0.38),
-        muzzlePos: new THREE.Vector3(0, 0.018, -0.18),
+        dualLeftGun: leftPistol,
+        dualRightGun: rightPistol,
+        dualWield: true,
+        hipPos: new THREE.Vector3(0.07, -0.155, -0.44),
+        adsPos: new THREE.Vector3(0.07, -0.115, -0.41),
+        muzzlePos: new THREE.Vector3(0.145, 0.01, -0.2),
+        dualMuzzleLeftPos: new THREE.Vector3(-0.285, 0.01, -0.2),
         reloadStyle: 'pistol',
-        twoHandPistol: true,
       };
     };
 
@@ -1426,6 +1506,16 @@ export class WeaponViewmodel {
       mag.rotation.x = 0.12;
       g.add(mag);
 
+      // Neon Pink Burst Demon Rails
+      for (const sx of [-0.023, 0.023]) {
+        const bNeon = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.004, 0.009, 0.3)),
+          this.neonGlowMat
+        );
+        bNeon.position.set(sx, 0.026, -0.09);
+        g.add(bNeon);
+      }
+
       return {
         group: g,
         movingPart: bolt,
@@ -1440,163 +1530,310 @@ export class WeaponViewmodel {
     };
 
     // =========================================================
-    // 8. SR-25 / SCAR-H 7.62 MARKSMAN RIFLE (DMR)
+    // 8. PLASMA BLASTER — ENERGY RIFLE (PLASMA)
     // =========================================================
-    const buildDMR = (): WeaponRig => {
+    const buildPlasma = (): WeaponRig => {
       const g = new THREE.Group();
 
-      const dmrShape = new THREE.Shape();
-      dmrShape.moveTo(-0.23, -0.04);
-      dmrShape.lineTo(-0.23, 0.024);
-      dmrShape.lineTo(-0.08, 0.036);
-      dmrShape.lineTo(0.24, 0.036);
-      dmrShape.lineTo(0.25, -0.02);
-      dmrShape.lineTo(-0.1, -0.022);
-      dmrShape.lineTo(-0.18, -0.044);
-      dmrShape.closePath();
-      g.add(new THREE.Mesh(trackGeo(buildSideProfileGeo(dmrShape, 0.042)), mats.fdeTan));
+      const bodyShape = new THREE.Shape();
+      bodyShape.moveTo(-0.22, -0.038);
+      bodyShape.lineTo(-0.22, 0.03);
+      bodyShape.lineTo(-0.07, 0.04);
+      bodyShape.lineTo(0.28, 0.04);
+      bodyShape.lineTo(0.32, 0.005);
+      bodyShape.lineTo(0.27, -0.022);
+      bodyShape.lineTo(-0.1, -0.022);
+      bodyShape.lineTo(-0.17, -0.044);
+      bodyShape.closePath();
+      g.add(new THREE.Mesh(trackGeo(buildSideProfileGeo(bodyShape, 0.044)), this.whiteChassisMat));
 
-      const handguard = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.04, 0.04, 0.3)),
-        mats.parkerizedSteel
+      const coreTube = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 0.24, 14)),
+        this.neonGlowMat
       );
-      handguard.position.set(0, 0.01, -0.37);
-      g.add(handguard);
+      coreTube.rotation.x = Math.PI / 2;
+      coreTube.position.set(0, 0.014, -0.22);
+      g.add(coreTube);
 
-      const dmrStop = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.022, 0.026, 0.038)),
-        mats.fdeTan
-      );
-      dmrStop.position.set(0, -0.014, -0.36);
-      dmrStop.rotation.x = 0.35;
-      g.add(dmrStop);
-
-      const barrel = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.01, 0.012, 0.25, 14)),
-        mats.stainlessSteel
-      );
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.014, -0.62);
-      g.add(barrel);
-
-      const dmrBrake = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.015, 0.014, 0.056, 8)),
+      const shroud = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.052, 0.034, 0.3)),
         mats.darkAnodized
       );
-      dmrBrake.rotation.x = Math.PI / 2;
-      dmrBrake.position.set(0, 0.014, -0.74);
-      g.add(dmrBrake);
+      shroud.position.set(0, 0.012, -0.32);
+      g.add(shroud);
 
-      g.add(makeRails(20, 0.039, 0.08, 0.024));
-
-      // TRUE HOLLOW LPVO Marksman Optic
-      const opticGeo = trackGeo(
-        buildHollowScopeGeo(0.019, 0.0235, 0.017, 0.0205, 0.022, 0.0265, 0.16, 20)
+      const emitterTip = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.016, 0.019, 0.08, 12)),
+        this.neonGlowMat
       );
-      const optic = new THREE.Mesh(opticGeo, mats.fdeTan);
-      optic.position.set(0, 0.066, 0.02);
+      emitterTip.rotation.x = Math.PI / 2;
+      emitterTip.position.set(0, 0.014, -0.5);
+      g.add(emitterTip);
+
+      g.add(makeRails(16, 0.042, 0.05, 0.022));
+      const { optic, centerY } = makeHoloSight(
+        0.045,
+        -0.02,
+        reticleCyan,
+        mats.darkAnodized
+      );
       g.add(optic);
-
-      g.add(
-        makeHollowMountRing(0.024, 0.0205, 0.066, -0.03, 0.016, mats.darkAnodized)
-      );
-      g.add(
-        makeHollowMountRing(0.024, 0.0205, 0.066, -0.09, 0.016, mats.darkAnodized)
-      );
-
-      const turret = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.0075, 0.0075, 0.01, 10)),
-        mats.darkAnodized
-      );
-      turret.position.set(0, 0.09, -0.06);
-      g.add(turret);
-
-      const dmrWindage = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.0065, 0.0065, 0.01, 10)),
-        mats.darkAnodized
-      );
-      dmrWindage.rotation.z = Math.PI / 2;
-      dmrWindage.position.set(0.023, 0.066, -0.06);
-      g.add(dmrWindage);
-
-      const rearLens = new THREE.Mesh(
-        trackGeo(new THREE.CircleGeometry(0.0185, 18)),
-        mats.opticLens
-      );
-      rearLens.position.set(0, 0.066, 0.015);
-      rearLens.renderOrder = 10;
-      g.add(rearLens);
-
-      const frontLens = new THREE.Mesh(
-        trackGeo(new THREE.CircleGeometry(0.021, 18)),
-        mats.opticLens
-      );
-      frontLens.position.set(0, 0.066, -0.135);
-      frontLens.renderOrder = 10;
-      g.add(frontLens);
-
-      const dot = new THREE.Mesh(
-        trackGeo(new THREE.RingGeometry(0.0035, 0.0046, 16)),
-        reticleRed
-      );
-      dot.position.set(0, 0.066, -0.005);
-      dot.renderOrder = 11;
-      g.add(dot);
-
-      for (const [w, h] of [
-        [0.03, 0.0007],
-        [0.0007, 0.03],
-      ]) {
-        const tick = new THREE.Mesh(
-          trackGeo(new THREE.PlaneGeometry(w, h)),
-          reticleRed
-        );
-        tick.position.set(0, 0.066, -0.005);
-        tick.renderOrder = 11;
-        g.add(tick);
-      }
-
-      const bolt = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.011, 0.014, 0.055)),
-        mats.stainlessSteel
-      );
-      bolt.position.set(0.023, 0.018, -0.03);
-      g.add(bolt);
 
       const grip = makeGrip(0.095);
       grip.position.set(0, -0.02, 0.07);
       g.add(grip);
       g.add(makeTriggerGuard(-0.024, 0.026));
 
-      const mag = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.024, 0.092, 0.066)),
+      const cell = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.026, 0.09, 0.064)),
+        this.neonGlowMat
+      );
+      cell.position.set(0, -0.068, -0.06);
+      g.add(cell);
+
+      return {
+        group: g,
+        movingPart: coreTube,
+        movingPartBaseZ: -0.22,
+        magazine: cell,
+        magBaseY: -0.068,
+        hipPos: new THREE.Vector3(0.2, -0.175, -0.42),
+        adsPos: new THREE.Vector3(0, -centerY, -0.35),
+        muzzlePos: new THREE.Vector3(0, 0.014, -0.55),
+        reloadStyle: 'mag',
+      };
+    };
+
+    // =========================================================
+    // 9. TITAN MINIGUN — 6-BARREL SPINNING ROTARY (MINIGUN)
+    // =========================================================
+    const buildMinigun = (): WeaponRig => {
+      const g = new THREE.Group();
+
+      const motor = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.062, 0.068, 0.28, 16)),
+        mats.darkAnodized
+      );
+      motor.rotation.x = Math.PI / 2;
+      motor.position.set(0, 0.01, 0.02);
+      g.add(motor);
+
+      const handleBar = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.09, 0.016, 0.14)),
+        this.neonGlowMat
+      );
+      handleBar.position.set(0, 0.092, -0.02);
+      g.add(handleBar);
+
+      for (const sx of [-0.04, 0.04]) {
+        const post = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.012, 0.045, 0.018)),
+          mats.polymerBlack
+        );
+        post.position.set(sx, 0.072, -0.02);
+        g.add(post);
+      }
+
+      const rotor = new THREE.Group();
+      rotor.position.set(0, 0.01, -0.36);
+      for (let bi = 0; bi < 6; bi++) {
+        const ang = (bi * Math.PI * 2) / 6;
+        const barrel = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.008, 0.008, 0.52, 8)),
+          mats.parkerizedSteel
+        );
+        barrel.rotation.x = Math.PI / 2;
+        barrel.position.set(Math.cos(ang) * 0.028, Math.sin(ang) * 0.028, 0);
+        rotor.add(barrel);
+      }
+      for (const rz of [-0.14, 0.08]) {
+        const clamp = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.044, 0.044, 0.02, 14)),
+          this.neonGlowMat
+        );
+        clamp.rotation.x = Math.PI / 2;
+        clamp.position.z = rz;
+        rotor.add(clamp);
+      }
+      g.add(rotor);
+
+      const drumMag = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.065, 0.065, 0.12, 16)),
         mats.polymerBlack
       );
-      mag.position.set(0, -0.07, -0.06);
+      drumMag.rotation.z = Math.PI / 2;
+      drumMag.position.set(0.06, -0.055, -0.06);
+      g.add(drumMag);
+
+      const drumBand = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.068, 0.068, 0.025, 16)),
+        this.neonGlowMat
+      );
+      drumBand.rotation.z = Math.PI / 2;
+      drumBand.position.set(0.06, -0.055, -0.06);
+      g.add(drumBand);
+
+      return {
+        group: g,
+        spinRotor: rotor,
+        magazine: drumMag,
+        magBaseY: -0.055,
+        hipPos: new THREE.Vector3(0.22, -0.22, -0.38),
+        adsPos: new THREE.Vector3(0.06, -0.14, -0.34),
+        muzzlePos: new THREE.Vector3(0, 0.01, -0.64),
+        reloadStyle: 'mag',
+      };
+    };
+
+    // =========================================================
+    // 10. THUNDERBOLT — CHAIN LIGHTNING COIL RIFLE (THUNDERBOLT)
+    // =========================================================
+    const buildThunderbolt = (): WeaponRig => {
+      const g = new THREE.Group();
+
+      const recShape = new THREE.Shape();
+      recShape.moveTo(-0.2, -0.036);
+      recShape.lineTo(-0.2, 0.032);
+      recShape.lineTo(0.24, 0.036);
+      recShape.lineTo(0.29, 0.008);
+      recShape.lineTo(0.26, -0.02);
+      recShape.lineTo(-0.1, -0.024);
+      recShape.closePath();
+      g.add(new THREE.Mesh(trackGeo(buildSideProfileGeo(recShape, 0.042)), mats.parkerizedSteel));
+
+      const barrelCore = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.013, 0.013, 0.36, 12)),
+        mats.darkAnodized
+      );
+      barrelCore.rotation.x = Math.PI / 2;
+      barrelCore.position.set(0, 0.012, -0.44);
+      g.add(barrelCore);
+
+      for (let ci = 0; ci < 5; ci++) {
+        const coil = new THREE.Mesh(
+          trackGeo(new THREE.TorusGeometry(0.022, 0.0045, 8, 16)),
+          this.neonGlowMat
+        );
+        coil.position.set(0, 0.012, -0.3 - ci * 0.065);
+        g.add(coil);
+      }
+
+      for (const sx of [-0.018, 0.018]) {
+        const prong = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.006, 0.012, 0.1)),
+          this.neonGlowMat
+        );
+        prong.position.set(sx, 0.012, -0.63);
+        g.add(prong);
+      }
+
+      const { optic, centerY } = makeHoloSight(
+        0.038,
+        -0.02,
+        reticleCyan,
+        mats.darkAnodized
+      );
+      g.add(optic);
+
+      const grip = makeGrip(0.095);
+      grip.position.set(0, -0.02, 0.06);
+      g.add(grip);
+      g.add(makeTriggerGuard(-0.024, 0.015));
+
+      const mag = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.024, 0.11, 0.05)),
+        mats.polymerBlack
+      );
+      mag.position.set(0, -0.075, -0.08);
+      mag.rotation.x = -0.14;
       g.add(mag);
 
       return {
         group: g,
-        movingPart: bolt,
-        movingPartBaseZ: -0.03,
+        movingPart: barrelCore,
+        movingPartBaseZ: -0.44,
         magazine: mag,
-        magBaseY: -0.07,
-        hipPos: new THREE.Vector3(0.2, -0.18, -0.43),
-        adsPos: new THREE.Vector3(0, -0.066, -0.34),
-        muzzlePos: new THREE.Vector3(0, 0.014, -0.75),
+        magBaseY: -0.075,
+        hipPos: new THREE.Vector3(0.2, -0.175, -0.42),
+        adsPos: new THREE.Vector3(0, -centerY, -0.35),
+        muzzlePos: new THREE.Vector3(0, 0.012, -0.68),
         reloadStyle: 'mag',
+      };
+    };
+
+    const buildKnife = (): WeaponRig => {
+      const g = new THREE.Group();
+
+      // Ergonomic stacked-leather / rubberized tactical handle
+      const pommel = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.015, 0.013, 0.014, 10)),
+        mats.darkAnodized
+      );
+      pommel.rotation.x = Math.PI / 2;
+      pommel.position.set(0, 0, 0.068);
+      g.add(pommel);
+
+      const handle = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.0135, 0.0145, 0.115, 10)),
+        mats.gripKnurl
+      );
+      handle.rotation.x = Math.PI / 2;
+      handle.position.set(0, 0, 0.005);
+      g.add(handle);
+
+      const guard = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.014, 0.048, 0.012)),
+        this.skinAccentMat
+      );
+      guard.position.set(0, 0.004, -0.056);
+      g.add(guard);
+
+      // Clip-point Bowie tactical blade
+      const bladeShape = new THREE.Shape();
+      bladeShape.moveTo(0, -0.012);
+      bladeShape.lineTo(0.165, -0.012);
+      bladeShape.lineTo(0.195, 0.002);
+      bladeShape.lineTo(0.155, 0.016);
+      bladeShape.lineTo(0, 0.016);
+      bladeShape.closePath();
+      const blade = new THREE.Mesh(
+        trackGeo(buildSideProfileGeo(bladeShape, 0.0045, 0.0012)),
+        mats.stainlessSteel
+      );
+      blade.position.set(0, 0.002, -0.062);
+      g.add(blade);
+
+      const spine = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.006, 0.006, 0.14)),
+        this.neonGlowMat
+      );
+      spine.position.set(0, 0.014, -0.13);
+      g.add(spine);
+
+      g.rotation.set(0.28, 0.25, -0.35);
+
+      return {
+        group: g,
+        hipPos: new THREE.Vector3(0.21, -0.17, -0.32),
+        adsPos: new THREE.Vector3(0.14, -0.14, -0.36),
+        muzzlePos: new THREE.Vector3(0, 0, -0.22),
+        reloadStyle: 'melee',
+        isMelee: true,
       };
     };
 
     this.rigs = {
       ar: buildAR(),
-      smg: buildSMG(),
-      shotgun: buildShotgun(),
       sniper: buildSniper(),
-      rocket: buildRocket(),
+      shotgun: buildShotgun(),
+      plasma: buildPlasma(),
       pistol: buildPistol(),
+      minigun: buildMinigun(),
+      rocket: buildRocket(),
+      thunderbolt: buildThunderbolt(),
       burst: buildBurst(),
-      dmr: buildDMR(),
+      smg: buildSMG(),
+      knife: buildKnife(),
     };
 
     for (const id of Object.keys(this.rigs) as WeaponId[]) {
@@ -1604,6 +1841,59 @@ export class WeaponViewmodel {
       rig.group.visible = id === 'ar';
       this.weaponPivot.add(rig.group);
     }
+
+    // Modular Skin Shroud + Tactical Attachments overlay mounted cleanly on active firearm
+    const shroud = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.044, 0.016, 0.18)),
+      this.skinBodyMat
+    );
+    shroud.position.set(0, 0.036, -0.14);
+    this.attachGroup.add(shroud);
+
+    this.attachForegrip = new THREE.Group();
+    const fgStem = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.011, 0.013, 0.085, 8)),
+      this.skinAccentMat
+    );
+    fgStem.position.set(0, -0.052, -0.22);
+    this.attachForegrip.add(fgStem);
+    this.attachGroup.add(this.attachForegrip);
+
+    this.attachHolo = new THREE.Group();
+    const holoFrame = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.028, 0.024, 0.045)),
+      this.skinAccentMat
+    );
+    holoFrame.position.set(0, 0.06, -0.02);
+    const holoLens = new THREE.Mesh(
+      trackGeo(new THREE.CircleGeometry(0.008, 10)),
+      reticleRed
+    );
+    holoLens.position.set(0, 0.062, -0.02);
+    this.attachHolo.add(holoFrame, holoLens);
+    this.attachGroup.add(this.attachHolo);
+
+    this.attachScope2x = new THREE.Group();
+    const s2xTube = new THREE.Mesh(
+      trackGeo(buildHollowScopeGeo(0.014, 0.018, 0.013, 0.016, 0.016, 0.02, 0.11, 16)),
+      this.skinBodyMat
+    );
+    s2xTube.position.set(0, 0.064, 0.01);
+    this.attachScope2x.add(s2xTube);
+    this.attachGroup.add(this.attachScope2x);
+
+    this.attachTacStock = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.026, 0.042, 0.12)),
+      this.skinBodyMat
+    );
+    this.attachTacStock.position.set(0, -0.008, 0.21);
+    this.attachGroup.add(this.attachTacStock);
+
+    this.attachForegrip.visible = false;
+    this.attachHolo.visible = false;
+    this.attachScope2x.visible = false;
+    this.attachTacStock.visible = false;
+    this.weaponPivot.add(this.attachGroup);
 
     // Tactical Sleeved Forearms & Gloved Hands
     const buildGlovedHand = (isRight: boolean): THREE.Group => {
@@ -1642,7 +1932,7 @@ export class WeaponViewmodel {
 
     const rightForearm = new THREE.Mesh(
       trackGeo(buildTaperedLimb(0.044, 0.039, 0.029, 0.26)),
-      mats.exoArmorPlate
+      this.sleeveMat
     );
     rightForearm.position.set(0.068, -0.155, 0.31);
     rightForearm.rotation.set(0.26, 0.22, -0.08);
@@ -1664,7 +1954,7 @@ export class WeaponViewmodel {
 
     const leftForearm = new THREE.Mesh(
       trackGeo(buildTaperedLimb(0.045, 0.04, 0.03, 0.3)),
-      mats.exoArmorPlate
+      this.sleeveMat
     );
     leftForearm.position.set(-0.155, -0.175, 0.07);
     leftForearm.rotation.set(0.32, -0.48, 0.22);
@@ -1834,7 +2124,33 @@ export class WeaponViewmodel {
     rotY += this.sprintBlend * 0.44;
     rotZ += this.sprintBlend * 0.18;
 
-    if (rig.twoHandPistol) {
+    if (rig.isMelee) {
+      this.leftArmGroup.visible = false;
+      this.attachGroup.visible = false;
+    } else if (rig.dualWield) {
+      this.leftArmGroup.visible = true;
+      this.attachGroup.visible = false;
+    } else {
+      this.leftArmGroup.visible = true;
+      this.attachGroup.visible = weaponId !== 'rocket' && weaponId !== 'minigun';
+    }
+
+    if (this.meleeSwingTimer > 0) {
+      this.meleeSwingTimer = Math.max(0, this.meleeSwingTimer - dt);
+      const t = 1 - this.meleeSwingTimer / 0.26;
+      const swing = Math.sin(t * Math.PI);
+      posX -= swing * 0.18;
+      posY -= swing * 0.05;
+      posZ -= swing * 0.16;
+      rotY += swing * 1.15;
+      rotX -= swing * 0.55;
+      rotZ += swing * 0.65;
+    }
+
+    if (rig.dualWield) {
+      this.rightArmGroup.position.set(0.12, -0.02, -0.02);
+      this.leftArmGroup.position.set(-0.22, -0.02, 0.18);
+    } else if (rig.twoHandPistol) {
       this.rightArmGroup.position.set(0, 0.005, -0.04);
       this.leftArmGroup.position.set(0.02, -0.032, 0.26);
     } else if (rig.shoulderMount) {
@@ -1843,6 +2159,31 @@ export class WeaponViewmodel {
     } else {
       this.rightArmGroup.position.set(0, 0, 0);
       this.leftArmGroup.position.set(0, 0, 0);
+    }
+
+    // Dual-Wield Twin Vipers alternating recoil kick
+    const justFiredFlash = muzzleFlashTimer > this.prevMuzzleFlash && muzzleFlashTimer > 0;
+    this.prevMuzzleFlash = muzzleFlashTimer;
+    if (rig.dualWield && justFiredFlash) {
+      this.dualToggle = !this.dualToggle;
+      if (this.dualToggle) this.dualLeftKick = 1.0;
+      else this.dualRightKick = 1.0;
+    }
+    this.dualLeftKick = THREE.MathUtils.damp(this.dualLeftKick, 0, 18, dt);
+    this.dualRightKick = THREE.MathUtils.damp(this.dualRightKick, 0, 18, dt);
+    if (rig.dualLeftGun && rig.dualRightGun) {
+      rig.dualLeftGun.position.z = -0.02 + this.dualLeftKick * 0.045;
+      rig.dualLeftGun.rotation.x = 0.02 + this.dualLeftKick * 0.22;
+      rig.dualRightGun.position.z = -0.02 + this.dualRightKick * 0.045;
+      rig.dualRightGun.rotation.x = 0.02 + this.dualRightKick * 0.22;
+    }
+
+    // Titan Minigun spinning rotary barrel assembly
+    if (rig.spinRotor) {
+      const targetSpin = muzzleFlashTimer > 0 || recoilKick > 0.08 ? 24.0 : 1.4;
+      this.rotorSpeed = THREE.MathUtils.damp(this.rotorSpeed, targetSpin, 10, dt);
+      this.rotorAngle += this.rotorSpeed * dt;
+      rig.spinRotor.rotation.z = this.rotorAngle;
     }
 
     this.slideTravel = THREE.MathUtils.damp(
@@ -1905,9 +2246,13 @@ export class WeaponViewmodel {
 
     if (muzzleFlashTimer > 0) {
       this.muzzleFlashGroup.visible = true;
+      const activeMuzzle =
+        rig.dualWield && this.dualToggle && rig.dualMuzzleLeftPos
+          ? rig.dualMuzzleLeftPos
+          : rig.muzzlePos;
       this.muzzleFlashGroup.position
         .copy(rig.group.position)
-        .add(rig.muzzlePos);
+        .add(activeMuzzle);
       this.muzzleFlashGroup.rotation.z = elapsed * 47.0;
       const pulse =
         (0.75 + Math.sin(elapsed * 90) * 0.25) * spec.flashScale;
@@ -1919,6 +2264,80 @@ export class WeaponViewmodel {
     } else {
       this.muzzleFlashGroup.visible = false;
       this.muzzleLight.intensity = 0;
+    }
+  }
+
+  public triggerMeleeSwing(): void {
+    this.meleeSwingTimer = 0.26;
+  }
+
+  public applyCustomization(
+    weaponId: WeaponId,
+    skinId: WeaponSkinId,
+    attachments: WeaponAttachmentLoadout = DEFAULT_ATTACHMENTS,
+    jacketStyle?: JacketStyle
+  ): void {
+    const skin = WEAPON_SKINS.find((s) => s.id === skinId) ?? WEAPON_SKINS[0];
+    this.skinBodyMat.color.setHex(skin.bodyHex);
+    this.skinAccentMat.color.setHex(skin.accentHex);
+
+    const baseGlow = WEAPON_SPECS[weaponId]?.glowColor ?? 0x38bdf8;
+    const glowHex = skin.emissiveHex !== 0 ? skin.emissiveHex : baseGlow;
+    this.neonGlowMat.color.setHex(glowHex);
+    this.neonGlowMat.emissive.setHex(glowHex);
+
+    if (jacketStyle) {
+      const jacket = JACKET_OPTIONS.find((j) => j.id === jacketStyle);
+      if (jacket) this.sleeveMat.color.setHex(jacket.primaryColor);
+    }
+
+    const rig = this.rigs[weaponId];
+    if (rig?.magazine) {
+      rig.magazine.scale.y = attachments.magazine === 'extended' ? 1.28 : 1.0;
+    }
+
+    const allowAttach =
+      weaponId !== 'knife' &&
+      weaponId !== 'rocket' &&
+      weaponId !== 'pistol' &&
+      weaponId !== 'minigun';
+    this.attachForegrip.visible = allowAttach && attachments.grip === 'foregrip';
+    this.attachHolo.visible =
+      allowAttach &&
+      weaponId !== 'sniper' &&
+      weaponId !== 'plasma' &&
+      weaponId !== 'thunderbolt' &&
+      attachments.optic === 'holo';
+    this.attachScope2x.visible =
+      allowAttach &&
+      weaponId !== 'sniper' &&
+      weaponId !== 'plasma' &&
+      weaponId !== 'thunderbolt' &&
+      attachments.optic === 'scope2x';
+    this.attachTacStock.visible = allowAttach && attachments.stock === 'tactical';
+  }
+
+  public setShowcaseMode(
+    enabled: boolean,
+    weaponId?: WeaponId,
+    skinId: WeaponSkinId = 'standard',
+    attachments: WeaponAttachmentLoadout = DEFAULT_ATTACHMENTS
+  ): void {
+    if (enabled && weaponId) {
+      for (const id of Object.keys(this.rigs) as WeaponId[]) {
+        this.rigs[id].group.visible = id === weaponId;
+      }
+      this.activeWeapon = weaponId;
+      this.leftArmGroup.visible = false;
+      this.rightArmGroup.visible = false;
+      this.muzzleFlashGroup.visible = false;
+      this.muzzleLight.intensity = 0;
+      this.applyCustomization(weaponId, skinId, attachments);
+      this.weaponPivot.position.set(0, 0, 0);
+      this.weaponPivot.rotation.set(0, 0, 0);
+    } else {
+      this.rightArmGroup.visible = true;
+      this.leftArmGroup.visible = !this.rigs[this.activeWeapon]?.isMelee;
     }
   }
 

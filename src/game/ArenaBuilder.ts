@@ -32,15 +32,28 @@ export interface SlidingDoor {
   wasOpen: boolean;
 }
 
-export type PickupKind = 'weapon' | 'medkit' | 'armor';
+export type PickupKind =
+  | 'weapon'
+  | 'medkit'
+  | 'armor'
+  | 'ammo'
+  | 'grenade'
+  | 'backpack'
+  | 'attachment'
+  | 'supply_crate';
 
 export interface WeaponPickup {
+  id: number;
   kind: PickupKind;
   weaponId?: WeaponId;
+  tier?: 1 | 2 | 3;
+  label: string;
   position: THREE.Vector3;
   displayGroup: THREE.Group;
   ringMesh: THREE.Mesh;
   cooldown: number;
+  oneShot?: boolean;
+  despawnTimer?: number;
 }
 
 export interface BotWaypoint {
@@ -62,6 +75,8 @@ export interface ArenaInstance {
   sunLight: THREE.DirectionalLight;
   hemiLight: THREE.HemisphereLight;
   getZoneName: (x: number, y: number, z: number) => string;
+  spawnDroppedLoot: (pos: THREE.Vector3) => void;
+  setSafeZone: (centerX: number, centerZ: number, radius: number, visible: boolean) => void;
   update: (
     dt: number,
     elapsed: number,
@@ -234,6 +249,60 @@ export function buildArena(
     return col;
   };
 
+  /**
+   * Adds tight axis-aligned or multi-segment colliders for any Y-rotated box so
+   * diagonal vehicles, walls, barriers, and fences never allow walk-through gaps.
+   */
+  const addRotatedBoxCollider = (
+    cx: number,
+    cy: number,
+    cz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    rotY: number,
+    localOffsetX = 0,
+    localOffsetZ = 0,
+    id?: string
+  ) => {
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+    const wcx = cx + localOffsetX * cosR + localOffsetZ * sinR;
+    const wcz = cz - localOffsetX * sinR + localOffsetZ * cosR;
+
+    if (Math.abs(sinR) < 0.08) {
+      addBoxCollider(wcx, cy, wcz, sx, sy, sz, id);
+      return;
+    }
+    if (Math.abs(cosR) < 0.08) {
+      addBoxCollider(wcx, cy, wcz, sz, sy, sx, id);
+      return;
+    }
+
+    const majorIsZ = sz >= sx;
+    const majorLen = majorIsZ ? sz : sx;
+    const minorThick = majorIsZ ? sx : sz;
+    const segCount = Math.max(2, Math.min(8, Math.ceil(majorLen / Math.max(1.2, minorThick * 1.15))));
+    const segMajor = majorLen / segCount;
+    const segAxX = Math.abs(cosR) * (majorIsZ ? minorThick : segMajor) + Math.abs(sinR) * (majorIsZ ? segMajor : minorThick);
+    const segAxZ = Math.abs(sinR) * (majorIsZ ? minorThick : segMajor) + Math.abs(cosR) * (majorIsZ ? segMajor : minorThick);
+
+    for (let i = 0; i < segCount; i++) {
+      const t = -majorLen * 0.5 + (i + 0.5) * segMajor;
+      const lx = localOffsetX + (majorIsZ ? 0 : t);
+      const lz = localOffsetZ + (majorIsZ ? t : 0);
+      addBoxCollider(
+        cx + lx * cosR + lz * sinR,
+        cy,
+        cz - lx * sinR + lz * cosR,
+        segAxX,
+        sy,
+        segAxZ,
+        id
+      );
+    }
+  };
+
   const addSolidBlock = (
     cx: number,
     cy: number,
@@ -285,13 +354,13 @@ export function buildArena(
   root.add(sky);
   disposables.push(sky.geometry, sky.material);
 
-  scene.fog = new THREE.FogExp2(0x9aaab5, 0.0014);
+  scene.fog = new THREE.FogExp2(0xc4d4e0, 0.00105);
 
-  const hemiLight = new THREE.HemisphereLight(0x9bd0f5, 0x455336, 0.78);
+  const hemiLight = new THREE.HemisphereLight(0xd8ecff, 0x9c9684, 1.12);
   hemiLight.position.set(0, 80, 0);
   root.add(hemiLight);
 
-  const sunLight = new THREE.DirectionalLight(0xfff1d6, 2.55);
+  const sunLight = new THREE.DirectionalLight(0xfff5e4, 2.95);
   sunLight.position.copy(sunDirection).multiplyScalar(140).add(new THREE.Vector3(52, 0, 0));
   sunLight.target.position.set(52, 0, 0);
   root.add(sunLight.target);
@@ -311,7 +380,7 @@ export function buildArena(
   }
   root.add(sunLight);
 
-  const fillLight = new THREE.DirectionalLight(0x6d99c7, 0.48);
+  const fillLight = new THREE.DirectionalLight(0xbfd8f2, 0.78);
   fillLight.position.set(-75, 42, -70);
   root.add(fillLight);
 
@@ -824,8 +893,7 @@ export function buildArena(
       root.add(cap);
     }
 
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    addBoxCollider(cx, 0.54, cz, rotated ? length : 0.72, 1.08, rotated ? 0.72 : length);
+    addRotatedBoxCollider(cx, 0.54, cz, 0.72, 1.08, length, rotY);
   };
 
   const buildSandbagWall = (
@@ -856,15 +924,7 @@ export function buildArena(
     topCourse.castShadow = shadowsEnabled;
     root.add(topCourse);
 
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    addBoxCollider(
-      cx,
-      (height + 0.24) * 0.5,
-      cz,
-      rotated ? length : 0.96,
-      height + 0.24,
-      rotated ? 0.96 : length
-    );
+    addRotatedBoxCollider(cx, (height + 0.24) * 0.5, cz, 0.96, height + 0.24, length, rotY);
   };
 
   const buildCrateStack = (
@@ -925,16 +985,8 @@ export function buildArena(
     }
 
     root.add(grp);
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
     const totalFenceH = height + (withBarbedTop ? 0.4 : 0);
-    addBoxCollider(
-      cx,
-      totalFenceH * 0.5,
-      cz,
-      rotated ? 0.35 : length,
-      totalFenceH,
-      rotated ? length : 0.35
-    );
+    addRotatedBoxCollider(cx, totalFenceH * 0.5, cz, length, totalFenceH, 0.45, rotY);
   };
 
   const buildMilitaryVehicle = (
@@ -1004,14 +1056,7 @@ export function buildArena(
           grp.add(w);
         }
       }
-      addBoxCollider(
-        cx,
-        1.15,
-        cz,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 6.4 : 2.8,
-        2.3,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 2.8 : 6.4
-      );
+      addRotatedBoxCollider(cx, 1.15, cz, 2.8, 2.3, 6.4, rotY);
     } else if (type === 'jeep') {
       // Tactical 4x4 Light Recon Jeep
       const chassis = new THREE.Mesh(
@@ -1099,14 +1144,7 @@ export function buildArena(
       antenna.position.set(-0.85, 2.2, 1.85);
       grp.add(antenna);
 
-      addBoxCollider(
-        cx,
-        1.1,
-        cz,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 4.3 : 2.15,
-        2.2,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 2.15 : 4.3
-      );
+      addRotatedBoxCollider(cx, 1.1, cz, 2.15, 2.2, 4.3, rotY);
     } else {
       // Tactical Military Supply Truck
       const chassis = new THREE.Mesh(
@@ -1164,14 +1202,7 @@ export function buildArena(
           grp.add(w);
         }
       }
-      addBoxCollider(
-        cx,
-        1.32,
-        cz,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 6.2 : 2.6,
-        2.64,
-        Math.abs(Math.sin(rotY)) > 0.7 ? 2.6 : 6.2
-      );
+      addRotatedBoxCollider(cx, 1.32, cz, 2.6, 2.64, 6.2, rotY);
     }
 
     root.add(grp);
@@ -1440,57 +1471,38 @@ export function buildArena(
     ];
 
     // Floor & Roof colliders
-    addBoxCollider(
-      cx,
-      cy + floorH * 0.5,
-      cz,
-      rotated ? l : w,
-      floorH,
-      rotated ? w : l
-    );
-    addBoxCollider(
-      cx,
-      cy + h - roofH * 0.5,
-      cz,
-      rotated ? l : w,
-      roofH,
-      rotated ? w : l
-    );
+    addRotatedBoxCollider(cx, cy + floorH * 0.5, cz, w, floorH, l, rotY);
+    addRotatedBoxCollider(cx, cy + h - roofH * 0.5, cz, w, roofH, l, rotY);
 
-    // Left & Right Wall colliders
-    for (const lx of [-w * 0.5 + wallT * 0.5, w * 0.5 - wallT * 0.5]) {
-      const [wx, wz] = toWorld(lx, 0);
-      addBoxCollider(
-        wx,
-        cy + h * 0.5,
-        wz,
-        rotated ? l : wallT,
-        h,
-        rotated ? wallT : l
-      );
+    // Thickened Left & Right Wall colliders (0.34m thick so zero wall tunneling)
+    for (const lx of [-w * 0.5 + 0.16, w * 0.5 - 0.16]) {
+      addRotatedBoxCollider(cx, cy + h * 0.5, cz, 0.34, h, l, rotY, lx, 0);
     }
 
     // Back Wall collider
-    const [bx, bz] = toWorld(0, backZ);
-    addBoxCollider(
-      bx,
-      cy + h * 0.5,
-      bz,
-      rotated ? wallT : w,
-      h,
-      rotated ? w : wallT
-    );
+    addRotatedBoxCollider(cx, cy + h * 0.5, cz, w, h, 0.36, rotY, 0, backZ);
 
-    // Interior cargo collider so player collides solidly with crates inside
-    const [kx, kz] = toWorld(-0.1, -openEnd * 1.75);
-    addBoxCollider(
-      kx,
-      cy + floorH + 0.52,
-      kz,
-      rotated ? 1.5 : 1.9,
-      1.04,
-      rotated ? 1.9 : 1.5
-    );
+    // Open Cargo Door leaf colliders so players cannot walk through swung-open steel doors
+    for (const sideSign of [-1, 1] as const) {
+      const doorWorldYaw = rotY + sideSign * openEnd * 2.15;
+      const hingeX = cx + sideSign * (w * 0.5 - 0.14) * cosR + doorEndZ * sinR;
+      const hingeZ = cz - sideSign * (w * 0.5 - 0.14) * sinR + doorEndZ * cosR;
+      addRotatedBoxCollider(
+        hingeX,
+        cy + h * 0.5,
+        hingeZ,
+        leafW,
+        h - 0.24,
+        0.28,
+        doorWorldYaw,
+        -sideSign * leafW * 0.5,
+        0
+      );
+    }
+
+    // Interior cargo colliders matching both innerCrate & innerAmmo
+    addRotatedBoxCollider(cx, cy + floorH + 0.525, cz, 1.25, 1.05, 1.35, rotY, -0.42, -openEnd * 1.85);
+    addRotatedBoxCollider(cx, cy + floorH + 0.325, cz, 0.95, 0.65, 1.05, rotY, 0.56, -openEnd * 1.45);
   };
 
   const buildForklift = (cx: number, cz: number, rotY: number) => {
@@ -1571,15 +1583,7 @@ export function buildArena(
     }
 
     root.add(grp);
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    addBoxCollider(
-      cx,
-      1.15,
-      cz,
-      rotated ? 3.8 : 1.65,
-      2.3,
-      rotated ? 1.65 : 3.8
-    );
+    addRotatedBoxCollider(cx, 1.18, cz, 1.65, 2.36, 3.85, rotY, 0, -0.32);
   };
 
   const buildFloodlightTower = (cx: number, cz: number, rotY: number) => {
@@ -1745,27 +1749,11 @@ export function buildArena(
 
     root.add(grp);
 
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    const cosR = Math.cos(rotY);
-    const sinR = Math.sin(rotY);
-    for (const lx of [-w * 0.5 + 0.1, w * 0.5 - 0.1]) {
-      addBoxCollider(
-        cx + lx * cosR,
-        (wallH + 0.8) * 0.5,
-        cz - lx * sinR,
-        rotated ? l : 0.3,
-        wallH + 0.8,
-        rotated ? 0.3 : l
-      );
+    for (const lx of [-w * 0.5 + 0.12, w * 0.5 - 0.12]) {
+      addRotatedBoxCollider(cx, (wallH + 0.8) * 0.5, cz, 0.36, wallH + 0.8, l, rotY, lx, 0);
     }
-    addBoxCollider(
-      cx,
-      ridgeH - 0.3,
-      cz,
-      rotated ? l : w,
-      0.8,
-      rotated ? w : l
-    );
+    addRotatedBoxCollider(cx, ridgeH - 0.3, cz, w, 0.8, l, rotY);
+    addRotatedBoxCollider(cx, 0.45, cz, 1.45, 0.9, 2.65, rotY, 0.85, 0);
     addSignPanel(tag, 'FIELD COMMAND', '#84cc16', cx, 2.5, cz, rotY, 2.4, 0.55);
   };
 
@@ -1889,8 +1877,7 @@ export function buildArena(
       grp.add(stake);
     }
     root.add(grp);
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    addBoxCollider(cx, 0.52, cz, rotated ? 0.65 : length, 1.04, rotated ? length : 0.65);
+    addRotatedBoxCollider(cx, 0.52, cz, length, 1.04, 0.65, rotY);
   };
 
   // --- 5. ZONE 1: SUBSTANTIALLY EXPANDED WEST CONTAINER DEPOT & LOGISTICS YARD (x: -92..-22, z: -60..+60) ---
@@ -2067,7 +2054,7 @@ export function buildArena(
     // Structural Steel Corner Columns & Sloped Gable Roof (with 3 stepped colliders matching slopes!)
     for (const sx of [cx - hw, cx + hw]) {
       for (const sz of [cz - hd, cz + hd]) {
-        addDecorMesh(sx, h * 0.5, sz, 1.0, h + 0.3, 1.0, mats.darkAnodized, false);
+        addSolidBlock(sx, h * 0.5, sz, 1.0, h + 0.3, 1.0, mats.darkAnodized, false);
       }
     }
     const leftSlope = new THREE.Mesh(
@@ -3007,9 +2994,8 @@ export function buildArena(
     }
 
     root.add(grp);
-    const rotated = Math.abs(Math.sin(rotY)) > 0.7;
-    addBoxCollider(jx, 1.4, jz, rotated ? 13.5 : 3.4, 2.6, rotated ? 3.4 : 13.5);
-    addBoxCollider(jx, 1.3, jz, 9.2, 0.9, 6.2);
+    addRotatedBoxCollider(jx, 1.4, jz, 3.4, 2.6, 13.5, rotY);
+    addRotatedBoxCollider(jx, 1.3, jz, 9.6, 0.9, 6.0, rotY);
   };
   buildFighterJet(150, -24, 0.22);
 
@@ -3071,7 +3057,7 @@ export function buildArena(
     }
 
     root.add(grp);
-    addBoxCollider(hx, 1.4, hz, 3.8, 2.6, 8.2);
+    addRotatedBoxCollider(hx, 1.4, hz, 3.8, 2.6, 9.2, rotY, 0, 0.8);
   };
   buildMilitaryHelicopter(136, 14, -0.55);
 
@@ -3090,7 +3076,7 @@ export function buildArena(
     cab.position.set(0, 1.45, -0.3);
     tug.add(cab);
     root.add(tug);
-    addBoxCollider(tx, 0.9, tz, 2.1, 1.8, 3.2);
+    addRotatedBoxCollider(tx, 0.9, tz, 2.1, 1.8, 3.2, 0.4);
   };
   buildGroundSupportEquip(138, 26);
   buildGroundSupportEquip(141, -14);
@@ -3423,22 +3409,41 @@ export function buildArena(
     });
   });
 
-  // --- 11. WEAPON, ARMOR & MEDKIT PICKUP STATIONS ---
-  const pickupLocations: { kind: PickupKind; weaponId?: WeaponId; pos: [number, number, number] }[] = [
-    { kind: 'weapon', weaponId: 'shotgun', pos: [52, 0, 32] },
-    { kind: 'weapon', weaponId: 'sniper', pos: [-22, 5.4, 42] },
-    { kind: 'weapon', weaponId: 'rocket', pos: [0, 0, -3.5] },
-    { kind: 'weapon', weaponId: 'smg', pos: [-45.5, 5.4, 22] },
-    { kind: 'weapon', weaponId: 'burst', pos: [66, 3.2, -30] },
-    { kind: 'weapon', weaponId: 'dmr', pos: [22, 5.4, -34] },
-    { kind: 'weapon', weaponId: 'sniper', pos: [96, 8.4, -11.6] },
-    { kind: 'weapon', weaponId: 'ar', pos: [18, 3.6, 28] },
-    { kind: 'weapon', weaponId: 'dmr', pos: [52.5, 3.8, -73] },
-    { kind: 'medkit', pos: [36, 0, 14] },
-    { kind: 'medkit', pos: [-60, 0, -39] },
-    { kind: 'armor', pos: [116, 0, 34] },
-    { kind: 'armor', pos: [116, 0, -34] },
-    { kind: 'medkit', pos: [134, 0, 0] },
+  // --- 11. WEAPON, ARMOR, BACKPACK, GRENADE, ATTACHMENT & SUPPLY CRATE LOOT SYSTEM ---
+  const pickupLocations: {
+    kind: PickupKind;
+    weaponId?: WeaponId;
+    tier?: 1 | 2 | 3;
+    label: string;
+    pos: [number, number, number];
+  }[] = [
+    { kind: 'weapon', weaponId: 'shotgun', label: 'THUNDER SHOTGUN', pos: [52, 0, 32] },
+    { kind: 'weapon', weaponId: 'sniper', label: 'VIPER SNIPER', pos: [-22, 5.4, 42] },
+    { kind: 'weapon', weaponId: 'rocket', label: 'ROCKET X LAUNCHER', pos: [0, 0, -3.5] },
+    { kind: 'weapon', weaponId: 'smg', label: 'SHADOW SMG', pos: [-45.5, 5.4, 22] },
+    { kind: 'weapon', weaponId: 'burst', label: 'BURST DEMON', pos: [66, 3.2, -30] },
+    { kind: 'weapon', weaponId: 'plasma', label: 'PLASMA BLASTER', pos: [22, 5.4, -34] },
+    { kind: 'weapon', weaponId: 'sniper', label: 'VIPER SNIPER', pos: [96, 8.4, -11.6] },
+    { kind: 'weapon', weaponId: 'ar', label: 'PHANTOM AR', pos: [18, 3.6, 28] },
+    { kind: 'weapon', weaponId: 'thunderbolt', label: 'THUNDERBOLT', pos: [52.5, 3.8, -73] },
+    { kind: 'weapon', weaponId: 'minigun', label: 'TITAN MINIGUN', pos: [118, 0, 0] },
+    { kind: 'weapon', weaponId: 'pistol', label: 'TWIN VIPERS', pos: [-34, 0, -14] },
+    { kind: 'medkit', label: 'TACTICAL MEDKIT (+45 HP)', pos: [36, 0, 14] },
+    { kind: 'medkit', label: 'TACTICAL MEDKIT (+45 HP)', pos: [-60, 0, -39] },
+    { kind: 'medkit', label: 'TACTICAL MEDKIT (+45 HP)', pos: [134, 0, 0] },
+    { kind: 'medkit', label: 'FIELD HOSPITAL MEDKIT', pos: [-16, 0, 62] },
+    { kind: 'armor', tier: 2, label: 'LVL 2 BALLISTIC VEST', pos: [116, 0, 34] },
+    { kind: 'armor', tier: 2, label: 'LVL 2 BALLISTIC VEST', pos: [116, 0, -34] },
+    { kind: 'armor', tier: 3, label: 'LVL 3 HEAVY EXO VEST', pos: [56, 0, -64] },
+    { kind: 'ammo', label: 'MILITARY AMMO BOX', pos: [-34, 0, 22] },
+    { kind: 'ammo', label: 'AIRFIELD AMMO CRATE', pos: [148, 0, 10] },
+    { kind: 'grenade', label: 'M67 FRAG GRENADES (x2)', pos: [26, 0, 22] },
+    { kind: 'grenade', label: 'M67 FRAG GRENADES (x2)', pos: [-46, 0, -14] },
+    { kind: 'backpack', tier: 2, label: 'TACTICAL BACKPACK LV.2', pos: [-18, 0, 56] },
+    { kind: 'backpack', tier: 3, label: 'HEAVY SUPPLY RUCKSACK LV.3', pos: [146, 0, -66] },
+    { kind: 'attachment', label: 'TACTICAL ATTACHMENT KIT', pos: [58, 0, 26] },
+    { kind: 'supply_crate', label: 'AIRDROP SUPPLY CRATE', pos: [138, 0, -18] },
+    { kind: 'supply_crate', label: 'CARGO SUPPLY CRATE', pos: [-54, 0, 6] },
   ];
 
   const pickupRingMat = trackMat(
@@ -3465,9 +3470,25 @@ export function buildArena(
       side: THREE.DoubleSide,
     })
   );
+  const crateRingMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
+    })
+  );
 
-  for (const p of pickupLocations) {
-    const [px, py, pz] = p.pos;
+  let nextPickupId = 1;
+  const createPickupStation = (spec: {
+    kind: PickupKind;
+    weaponId?: WeaponId;
+    tier?: 1 | 2 | 3;
+    label: string;
+    pos: [number, number, number];
+    oneShot?: boolean;
+  }) => {
+    const [px, py, pz] = spec.pos;
     const base = new THREE.Mesh(
       trackGeo(new THREE.CylinderGeometry(0.85, 1.0, 0.14, 12)),
       mats.darkAnodized
@@ -3475,9 +3496,18 @@ export function buildArena(
     base.position.set(px, py + 0.07, pz);
     root.add(base);
 
+    const ringMat =
+      spec.kind === 'medkit'
+        ? medRingMat
+        : spec.kind === 'armor' || spec.kind === 'backpack'
+          ? armorRingMat
+          : spec.kind === 'supply_crate'
+            ? crateRingMat
+            : pickupRingMat;
+
     const ringMesh = new THREE.Mesh(
       trackGeo(new THREE.RingGeometry(0.68, 0.86, 20)),
-      p.kind === 'medkit' ? medRingMat : p.kind === 'armor' ? armorRingMat : pickupRingMat
+      ringMat
     );
     ringMesh.rotation.x = -Math.PI / 2;
     ringMesh.position.set(px, py + 0.16, pz);
@@ -3486,19 +3516,56 @@ export function buildArena(
     const displayGroup = new THREE.Group();
     displayGroup.position.set(px, py + 0.95, pz);
 
-    if (p.kind === 'medkit') {
+    if (spec.kind === 'medkit') {
       const box = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.56, 0.36, 0.42)), mats.arcticWhiteArmor);
       displayGroup.add(box);
       const c1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.08, 0.44)), medRingMat);
       const c2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.24, 0.44)), medRingMat);
       displayGroup.add(c1, c2);
-    } else if (p.kind === 'armor') {
-      const vest = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.48, 0.56, 0.28)), mats.cobaltArmor);
+    } else if (spec.kind === 'armor') {
+      const vest = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.5, 0.58, 0.28)),
+        spec.tier === 3 ? mats.darkAnodized : mats.cobaltArmor
+      );
       displayGroup.add(vest);
-      const plate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.38, 0.32)), mats.cyanWeaponArmor);
+      const plate = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.34, 0.38, 0.32)),
+        spec.tier === 3 ? pickupRingMat : mats.cyanWeaponArmor
+      );
       displayGroup.add(plate);
+    } else if (spec.kind === 'ammo') {
+      const can = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.54, 0.34, 0.32)), mats.oliveArmor);
+      const latch = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.58, 0.08, 0.35)), mats.hazardStripe);
+      latch.position.y = 0.08;
+      displayGroup.add(can, latch);
+    } else if (spec.kind === 'grenade') {
+      const body = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.18, 10, 8)), mats.oliveArmor);
+      body.scale.set(0.95, 1.18, 0.95);
+      const spoon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.06, 0.14, 0.09)), mats.darkAnodized);
+      spoon.position.set(0, 0.2, 0.03);
+      displayGroup.add(body, spoon);
+    } else if (spec.kind === 'backpack') {
+      const pack = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.46, 0.56, 0.28)),
+        spec.tier === 3 ? mats.cobaltArmor : mats.tanArmor
+      );
+      const flap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.48, 0.16, 0.3)), mats.darkAnodized);
+      flap.position.y = 0.16;
+      displayGroup.add(pack, flap);
+    } else if (spec.kind === 'attachment') {
+      const caseBox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.56, 0.18, 0.36)), mats.darkAnodized);
+      const stripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.58, 0.04, 0.12)), pickupRingMat);
+      displayGroup.add(caseBox, stripe);
+    } else if (spec.kind === 'supply_crate') {
+      displayGroup.position.y = py + 0.56;
+      const crate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.1, 0.82, 0.82)), mats.oliveArmor);
+      const lid = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.16, 0.14, 0.88)), mats.rustOrangeArmor);
+      lid.position.y = 0.42;
+      const beacon = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.12, 0.25, 8)), crateRingMat);
+      beacon.position.y = 0.58;
+      displayGroup.add(crate, lid, beacon);
     } else {
-      const wid = p.weaponId ?? 'ar';
+      const wid = spec.weaponId ?? 'ar';
       const body = new THREE.Mesh(
         trackGeo(
           new THREE.BoxGeometry(
@@ -3507,9 +3574,11 @@ export function buildArena(
             wid === 'sniper' ? 1.15 : 0.72
           )
         ),
-        wid === 'sniper' || wid === 'dmr'
-          ? mats.fdeTan
-          : mats.parkerizedSteel
+        wid === 'sniper' || wid === 'thunderbolt'
+          ? mats.cobaltArmor
+          : wid === 'plasma'
+            ? mats.cyanWeaponArmor
+            : mats.parkerizedSteel
       );
       displayGroup.add(body);
       const barrel = new THREE.Mesh(
@@ -3523,14 +3592,33 @@ export function buildArena(
     root.add(displayGroup);
 
     pickups.push({
-      kind: p.kind,
-      weaponId: p.weaponId,
+      id: nextPickupId++,
+      kind: spec.kind,
+      weaponId: spec.weaponId,
+      tier: spec.tier,
+      label: spec.label,
       position: new THREE.Vector3(px, py + 0.8, pz),
       displayGroup,
       ringMesh,
       cooldown: 0,
+      oneShot: spec.oneShot,
+      despawnTimer: spec.oneShot ? 28.0 : undefined,
     });
+  };
+
+  for (const p of pickupLocations) {
+    createPickupStation(p);
   }
+
+  const spawnDroppedLoot = (pos: THREE.Vector3) => {
+    if (pickups.length > 48) return;
+    createPickupStation({
+      kind: 'supply_crate',
+      label: 'ELIMINATED OPERATIVE LOOT',
+      pos: [pos.x, Math.max(0, pos.y), pos.z],
+      oneShot: true,
+    });
+  };
 
   // --- 12. VERIFIED LOCAL GLB SHOWCASE ASSETS ---
   const soldierPad = new THREE.Mesh(
@@ -3684,6 +3772,57 @@ export function buildArena(
     { x: 176, y: 0, z: 28, zone: 'RUNWAY SOUTH' },
   ];
 
+  // Battle Royale Safe Zone Energy Dome
+  const safeZoneWallGeo = trackGeo(new THREE.CylinderGeometry(1, 1, 80, 48, 1, true));
+  const safeZoneWallMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x06b6d4,
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const safeZoneWall = new THREE.Mesh(safeZoneWallGeo, safeZoneWallMat);
+  safeZoneWall.position.set(24, 38, 0);
+  safeZoneWall.visible = false;
+  safeZoneWall.raycast = () => {};
+  root.add(safeZoneWall);
+
+  const safeZoneRingGeo = trackGeo(new THREE.RingGeometry(0.992, 1.0, 64));
+  const safeZoneRingMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  const safeZoneGroundRing = new THREE.Mesh(safeZoneRingGeo, safeZoneRingMat);
+  safeZoneGroundRing.rotation.x = -Math.PI / 2;
+  safeZoneGroundRing.position.set(24, 0.12, 0);
+  safeZoneGroundRing.visible = false;
+  safeZoneGroundRing.raycast = () => {};
+  root.add(safeZoneGroundRing);
+
+  const setSafeZone = (
+    centerX: number,
+    centerZ: number,
+    radius: number,
+    visible: boolean
+  ) => {
+    safeZoneWall.visible = visible;
+    safeZoneGroundRing.visible = visible;
+    if (visible) {
+      safeZoneWall.position.set(centerX, 38, centerZ);
+      safeZoneWall.scale.set(radius, 1, radius);
+      safeZoneGroundRing.position.set(centerX, 0.12, centerZ);
+      safeZoneGroundRing.scale.set(radius, radius, 1);
+    }
+  };
+
   return {
     root,
     shootables,
@@ -3707,6 +3846,8 @@ export function buildArena(
     sunLight,
     hemiLight,
     getZoneName,
+    spawnDroppedLoot,
+    setSafeZone,
     update: (
       dt: number,
       elapsed: number,
@@ -3767,7 +3908,23 @@ export function buildArena(
         }
       }
 
-      for (const p of pickups) {
+      for (let i = pickups.length - 1; i >= 0; i--) {
+        const p = pickups[i];
+        if (p.oneShot && p.cooldown > 0) {
+          p.displayGroup.visible = false;
+          p.ringMesh.visible = false;
+          root.remove(p.displayGroup, p.ringMesh);
+          pickups.splice(i, 1);
+          continue;
+        }
+        if (p.despawnTimer !== undefined) {
+          p.despawnTimer -= dt;
+          if (p.despawnTimer <= 0) {
+            root.remove(p.displayGroup, p.ringMesh);
+            pickups.splice(i, 1);
+            continue;
+          }
+        }
         if (p.cooldown > 0) {
           p.cooldown = Math.max(0, p.cooldown - dt);
           p.displayGroup.visible = false;
@@ -3775,9 +3932,11 @@ export function buildArena(
         } else {
           p.displayGroup.visible = true;
           p.ringMesh.visible = true;
-          p.displayGroup.rotation.y = elapsed * 1.65;
-          p.displayGroup.position.y =
-            p.position.y + 0.15 + Math.sin(elapsed * 2.4) * 0.08;
+          p.displayGroup.rotation.y = elapsed * (p.kind === 'supply_crate' ? 0.55 : 1.65);
+          if (p.kind !== 'supply_crate') {
+            p.displayGroup.position.y =
+              p.position.y + 0.15 + Math.sin(elapsed * 2.4) * 0.08;
+          }
         }
       }
     },
